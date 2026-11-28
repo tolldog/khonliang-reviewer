@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
+
+import pytest
 
 from khonliang_bus.testing import AgentTestHarness
 
@@ -293,6 +296,7 @@ class _FakeGithub:
             title="Test PR",
             head_sha="abc123",
             head_ref="feat/x",
+            base_sha="def456",
             base_ref="main",
         )
         self._diff = diff
@@ -307,6 +311,7 @@ class _FakeGithub:
         self._file_content_error = file_content_error
         self.submit_calls: list[dict[str, Any]] = []
         self.file_fetches: list[tuple[str, str]] = []
+        self.revision_calls: list[tuple[str, ...]] = []
 
     async def get_file_content(self, repo: str, path: str, ref: str) -> str:
         self.file_fetches.append((path, ref))
@@ -317,11 +322,13 @@ class _FakeGithub:
         return self._file_contents[path]
 
     async def get_pr_metadata(self, repo: str, pr_number: int) -> PRMetadata:
+        self.revision_calls.append(("metadata", repo, str(pr_number)))
         if self._metadata_error is not None:
             raise self._metadata_error
         return self._metadata
 
-    async def get_pr_diff(self, repo: str, pr_number: int) -> str:
+    async def get_pr_diff(self, repo: str, *, base_sha: str, head_sha: str) -> str:
+        self.revision_calls.append(("diff", repo, base_sha, head_sha))
         if self._diff_error is not None:
             raise self._diff_error
         return self._diff
@@ -392,6 +399,11 @@ async def test_review_pr_fetches_reviews_and_posts():
     assert "diff --git" in provider.last_request.content
     assert provider.last_request.kind == "pr_diff"
     assert provider.last_request.context["pr"]["number"] == 42
+    assert github.revision_calls == [
+        ("metadata", "tolldog/example", "42"),
+        ("diff", "tolldog/example", "def456", "abc123"),
+        ("metadata", "tolldog/example", "42"),
+    ]
     # github submit was called with the formatted body + comments
     assert len(github.submit_calls) == 1
     call = github.submit_calls[0]
@@ -419,6 +431,7 @@ async def test_review_pr_dry_run_does_not_post():
     )
 
     assert github.submit_calls == []
+    assert result["disposition"] == "dry_run"
     assert result["github"]["dry_run"] is True
     assert "body" in result["github"]
     assert "comments" in result["github"]
@@ -453,6 +466,7 @@ async def test_review_pr_threads_pr_context_into_review_request():
             labels=["refactor", "ready-to-review"],
             head_sha="deadbeef",
             head_ref="feat/refactor",
+            base_sha="aabbcc",
             base_ref="main",
             author="tolldog",
         )
@@ -466,6 +480,7 @@ async def test_review_pr_threads_pr_context_into_review_request():
     assert pr["title"] == "Refactor fetcher"
     assert pr["labels"] == ["refactor", "ready-to-review"]
     assert pr["head_sha"] == "deadbeef"
+    assert pr["base_sha"] == "aabbcc"
     assert pr["author"] == "tolldog"
 
 
@@ -639,6 +654,19 @@ async def test_review_pr_fetch_failure_returns_error():
     assert provider.last_request is None
 
 
+async def test_review_pr_requires_both_snapshot_shas():
+    github = _FakeGithub(metadata=PRMetadata(repo="tolldog/example", number=42, head_sha="abc123"))
+    provider = _RecordingProvider("ollama", _make_result())
+    harness = _make_harness(provider, github=github)
+
+    result = await harness.call("review_pr", {"repo": "tolldog/example", "pr_number": 42})
+
+    assert "missing its base or head SHA" in result["error"]
+    assert github.revision_calls == [("metadata", "tolldog/example", "42")]
+    assert not github.submit_calls
+    assert provider.last_request is None
+
+
 async def test_review_pr_submit_failure_returns_review_result_plus_error():
     """If posting fails, the caller still sees the review we generated."""
     finding = ReviewFinding(
@@ -659,6 +687,7 @@ async def test_review_pr_submit_failure_returns_review_result_plus_error():
     )
 
     assert "error" in result
+    assert result["disposition"] == "errored"
     assert "github post failed" in result["error"]
     # original review still observable
     assert result["summary"] == "ok"
@@ -705,13 +734,19 @@ def test_diff_changed_paths_and_artifact_classification():
     assert not _is_artifact_pr_file("README.md")  # not under specs/
 
 
-def _make_artifact_harness(github, *, spec_findings=None):
+def _make_artifact_harness(github, *, spec_findings=None, spec_result=None):
     ollama = _RecordingProvider(
         "ollama", ReviewResult(request_id="r", summary="code", findings=[])
     )
     claude = _RecordingProvider(
         "claude_cli",
-        ReviewResult(request_id="r", summary="spec review", findings=spec_findings or []),
+        spec_result or ReviewResult(
+            request_id="r",
+            summary="spec review",
+            findings=spec_findings or [],
+            backend="claude_cli",
+            model="test-claude",
+        ),
     )
     from reviewer.defaults import DEFAULT_REVIEWER_BACKEND
 
@@ -743,17 +778,56 @@ async def test_review_pr_docs_only_routes_to_artifact_pipeline():
     ]
     harness, ollama, claude = _make_artifact_harness(github, spec_findings=spec_findings)
 
-    await harness.call("review_pr", {"repo": "tolldog/example", "pr_number": 42})
+    result = await harness.call("review_pr", {"repo": "tolldog/example", "pr_number": 42})
 
     # spec routed to the artifact pipeline (claude), full file fetched at head
     assert claude.last_request is not None
     assert claude.last_request.kind == "spec"
     assert ollama.last_request is None  # no code diff
     assert github.file_fetches == [("specs/MS-B/spec.md", "abc123")]
+    assert claude.last_request.metadata["base_sha"] == "def456"
+    assert claude.last_request.metadata["head_sha"] == "abc123"
+    assert (result["backend"], result["model"]) == ("claude_cli", "test-claude")
+    assert result["artifact_reviews"] == [{
+        "path": "specs/MS-B/spec.md",
+        "status": "reviewed",
+        "backend": "claude_cli",
+        "model": "test-claude",
+    }]
     # finding is title-prefixed with the file and posted
     assert github.submit_calls, "review was not posted"
     assert "[specs/MS-B/spec.md]" in github.submit_calls[0]["body"]
     assert "Acceptance untestable" in github.submit_calls[0]["body"]
+
+
+@pytest.mark.parametrize("moved", ["head_sha", "base_sha"])
+async def test_review_pr_does_not_post_if_snapshot_moves_before_submission(moved):
+    class _MovingGithub(_FakeGithub):
+        async def get_pr_diff(self, repo: str, *, base_sha: str, head_sha: str) -> str:
+            diff = await super().get_pr_diff(repo, base_sha=base_sha, head_sha=head_sha)
+            self._metadata = replace(self._metadata, **{moved: "789abc"})
+            return diff
+
+    path = "specs/MS-B/spec.md"
+    github = _MovingGithub(
+        diff=f"diff --git a/{path} b/{path}\n@@ -1 +1 @@\n+# Spec\n",
+        file_contents={path: "# Spec\n\noriginal snapshot"},
+    )
+    harness, _, claude = _make_artifact_harness(github)
+
+    result = await harness.call("review_pr", {"repo": "tolldog/example", "pr_number": 42})
+
+    assert github.revision_calls == [
+        ("metadata", "tolldog/example", "42"),
+        ("diff", "tolldog/example", "def456", "abc123"),
+        ("metadata", "tolldog/example", "42"),
+    ]
+    assert github.file_fetches == [(path, "abc123")]
+    assert claude.last_request.content == "# Spec\n\noriginal snapshot"
+    assert result["pr"][moved] != "789abc"
+    assert result["disposition"] == "errored"
+    assert result["error_category"] == "stale_pr_revision"
+    assert not github.submit_calls
 
 
 async def test_review_pr_mixed_routes_per_file():
@@ -815,29 +889,32 @@ def test_merge_review_results():
     assert merged["usage"] == {"input_tokens": 5}
 
 
-async def test_review_pr_artifact_fetch_error_is_comment_not_fatal():
+async def test_review_pr_artifact_fetch_error_prevents_post():
     github = _FakeGithub(
         diff="diff --git a/specs/MS-B/spec.md b/specs/MS-B/spec.md\n@@ -1 +1 @@\n+# Spec\n",
         file_content_error=GithubClientError("get_file_content: 500"),
     )
-    harness, ollama, claude = _make_artifact_harness(github)
+    harness, _, claude = _make_artifact_harness(github)
 
     res = await harness.call("review_pr", {"repo": "tolldog/example", "pr_number": 42})
 
-    assert not res.get("error")
-    assert github.submit_calls, "review still posts"
-    body = github.submit_calls[0]["body"]
-    assert "[specs/MS-B/spec.md]" in body and "could not fetch" in body
+    assert res["error"]
+    assert res["disposition"] == "errored"
+    assert res["findings"] == []
+    assert not github.submit_calls
+    assert claude.last_request is None
+    failure, = res["artifact_reviews"]
+    assert failure["path"] == "specs/MS-B/spec.md"
+    assert failure["status"] == "failed"
+    assert "could not fetch" in failure["error"]
 
 
-async def test_review_pr_artifact_review_raise_is_comment_not_fatal(monkeypatch):
-    # If the per-file artifact review *raises* (not just returns an error dict),
-    # review_pr must still post — one bad file can't fail the whole PR review.
+async def test_review_pr_artifact_review_raise_prevents_post(monkeypatch):
     github = _FakeGithub(
         diff="diff --git a/specs/MS-B/spec.md b/specs/MS-B/spec.md\n@@ -1 +1 @@\n+# Spec\n",
         file_contents={"specs/MS-B/spec.md": "# Spec\n\nbody"},
     )
-    harness, ollama, claude = _make_artifact_harness(github)
+    harness, _, _ = _make_artifact_harness(github)
 
     async def _boom(args):
         raise RuntimeError("kaboom in review_artifact")
@@ -845,10 +922,52 @@ async def test_review_pr_artifact_review_raise_is_comment_not_fatal(monkeypatch)
     monkeypatch.setattr(harness.agent, "handle_review_artifact", _boom)
     res = await harness.call("review_pr", {"repo": "tolldog/example", "pr_number": 42})
 
-    assert not res.get("error")
-    assert github.submit_calls, "review still posts"
-    body = github.submit_calls[0]["body"]
-    assert "[specs/MS-B/spec.md]" in body and "raised" in body
+    assert res["error"]
+    assert res["disposition"] == "errored"
+    assert res["findings"] == []
+    assert not github.submit_calls
+    failure, = res["artifact_reviews"]
+    assert failure["status"] == "failed"
+    assert "kaboom in review_artifact" in failure["error"]
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+async def test_review_pr_artifact_provider_error_reports_identity_and_does_not_post(mixed):
+    path = "specs/MS-B/spec.md"
+    diff = f"diff --git a/{path} b/{path}\n@@ -1 +1 @@\n+# Spec\n"
+    if mixed:
+        diff += "diff --git a/src/app.py b/src/app.py\n@@ -1 +1 @@\n+code\n"
+    github = _FakeGithub(diff=diff, file_contents={path: "# Spec\n\nbody"})
+    spec_result = ReviewResult(
+        request_id="spec-failed",
+        summary="",
+        disposition="errored",
+        backend="claude_cli",
+        model="test-claude",
+        error="subprocess timed out",
+        error_category="subprocess_timeout",
+    )
+    harness, _, _ = _make_artifact_harness(github, spec_result=spec_result)
+
+    res = await harness.call("review_pr", {"repo": "tolldog/example", "pr_number": 42})
+
+    assert res["disposition"] == "errored"
+    assert res["error_category"] == "artifact_review_failed"
+    assert res["error"]
+    assert res["findings"] == []
+    assert res["artifact_reviews"] == [{
+        "path": path,
+        "status": "failed",
+        "backend": "claude_cli",
+        "model": "test-claude",
+        "error": "subprocess timed out",
+        "error_category": "subprocess_timeout",
+    }]
+    if mixed:
+        assert "code" in res["summary"]
+    else:
+        assert (res["backend"], res["model"]) == ("claude_cli", "test-claude")
+    assert not github.submit_calls
 
 
 # ---------------------------------------------------------------------------

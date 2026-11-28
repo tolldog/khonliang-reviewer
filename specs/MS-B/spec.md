@@ -83,7 +83,7 @@ The rule table's output shape grows from `PolicyDecision` (the existing dataclas
 7. Three-tier evaluator gate behavior (per `fr_reviewer_cb081fa8`, runs in selector layer before distill):
    - When `DistillConfig.consensus == False`: selector picks one provider per the rule table, runs once. No escalation. Result flows into distill pipeline.
    - When `DistillConfig.consensus == True` and disagreement is below threshold: selector parallel-samples N=3 local-tier runs, converges findings via overlap. Consensus result flows into distill pipeline.
-   - When `DistillConfig.consensus == True` and disagreement is above threshold: selector escalates to `claude_cli`; the escalation output (with `usage.disposition: "escalated-approved"` so the trailer convention can record it) flows into distill pipeline.
+   - When `DistillConfig.consensus == True` and disagreement is above threshold: selector escalates to `claude_cli`; the escalation output flows into the distill pipeline. Sign-off depends on the completed result and its findings, not the routing choice.
 8. Performance: distill pipeline overhead is below 50ms for a 10-finding result on local hardware (no LLM calls in the post-provider transforms; consensus's LLM cost is metered separately via the provider's own `UsageEvent`).
 9. Tests cover: each transform in isolation, the full pipeline ordering, the audit_corpus short-circuit, the consensus-disagreement escalation path, and the rule-table → DistillConfig → pipeline composition.
 

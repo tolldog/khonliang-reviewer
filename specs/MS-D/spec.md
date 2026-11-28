@@ -84,7 +84,7 @@ None of these are large; together they remove ~5 categories of friction.
   - 0 concern + 0 comment + 0 nit (or all filtered) → `approved`
   - 0 concern + ≥1 comment/nit → `approved-with-findings`
   - ≥1 concern → `concerns-raised` (caller decides whether to escalate; the trailer is honest about the count).
-  - Provider returned `error_category="claude_cli_escalation"` → `escalated-approved`.
+  - Failed or non-completed reviews do not produce a trailer. Routing metadata never overrides completion or findings.
 - Trailer format (locked):
   ```
   Agent-Reviewed-by: <role>/<backend>/<model> <verdict>[: <short reason ≤ 80 chars>]
