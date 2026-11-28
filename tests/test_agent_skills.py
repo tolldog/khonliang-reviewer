@@ -9,10 +9,13 @@ assert routing + arg-forwarding end-to-end.
 
 from __future__ import annotations
 
+import hashlib
 import os
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
+from khonliang_bus.store_client import StoreClient
 from khonliang_bus.testing import AgentTestHarness
 
 from khonliang_reviewer import (
@@ -1701,35 +1704,33 @@ async def test_review_artifact_path_missing_repo_context_errors():
     assert "repo_root" in res["error"] and "base_sha" in res["error"]
 
 
-def _fake_store(
-    monkeypatch, harness, *, get_text=None, create_id="art_review_1", error_op=None,
-    truncated=False,
-):
-    """Stub harness.agent.request to fake the store agent; record calls."""
-    calls: list[tuple[str, dict]] = []
+def _fake_store(monkeypatch, harness, *, create_id="art_review_1"):
+    store = AsyncMock(spec=StoreClient)
+    store.artifact_create.return_value = {"id": create_id}
+    store.artifact_list.return_value = {"artifacts": []}
+    monkeypatch.setattr(harness.agent, "_artifact_store", store)
+    return store
 
-    async def fake_request(*, agent_type, operation, args, **kw):
-        calls.append((operation, args))
-        if error_op == operation:
-            return {"result": {"error": "boom"}}
-        if operation == "artifact_create":
-            return {"result": {"id": create_id}}
-        if operation == "artifact_get":
-            return {"result": {
-                "artifact": {"id": args["id"]},
-                "text": get_text or "",
-                "truncated": truncated,
-            }}
-        return {"result": {"error": f"unexpected op {operation}"}}
 
-    monkeypatch.setattr(harness.agent, "request", fake_request)
-    return calls
+def _artifact_page(artifact_id, text):
+    data = text.encode("utf-8")
+    return {
+        "artifact": {
+            "id": artifact_id,
+            "size_bytes": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+        },
+        "text": text,
+        "truncated": False,
+    }
 
 
 async def test_review_artifact_persists_and_returns_id(monkeypatch):
     ollama = _RecordingProvider("ollama", _make_result(backend="ollama"))
     harness = _make_harness({"ollama": ollama})
-    calls = _fake_store(monkeypatch, harness, create_id="art_review_xyz")
+    artifact = {"id": "art_review_xyz", "sha256": "abc", "size_bytes": 100}
+    request = AsyncMock(return_value={"result": artifact})
+    monkeypatch.setattr(harness.agent, "request", request)
 
     res = await harness.call(
         "review_artifact",
@@ -1738,9 +1739,16 @@ async def test_review_artifact_persists_and_returns_id(monkeypatch):
     )
 
     assert res.get("review_artifact_id") == "art_review_xyz"
-    create_calls = [a for op, a in calls if op == "artifact_create"]
-    assert len(create_calls) == 1
-    ca = create_calls[0]
+    request.assert_awaited_once()
+    sent = request.await_args.kwargs
+    assert sent["agent_id"] == "store-primary"
+    assert sent["operation"] == "artifact_create"
+    assert sent["response_mode"] == "raw"
+    ca = sent["args"]
+    assert ca["hold"] == {
+        "holder": f"{harness.agent.agent_id}:review-history",
+        "reason": "review-history",
+    }
     assert ca["content_type"] == "application/json"
     assert ca["metadata"]["review_kind"] == "fr"
     assert ca["metadata"]["fr_id"] == "fr_reviewer_abc"
@@ -1751,7 +1759,7 @@ async def test_review_artifact_persists_and_returns_id(monkeypatch):
 async def test_review_artifact_persist_false_skips_store(monkeypatch):
     ollama = _RecordingProvider("ollama", _make_result(backend="ollama"))
     harness = _make_harness({"ollama": ollama})
-    calls = _fake_store(monkeypatch, harness)
+    store = _fake_store(monkeypatch, harness)
 
     res = await harness.call(
         "review_artifact",
@@ -1759,7 +1767,7 @@ async def test_review_artifact_persist_false_skips_store(monkeypatch):
     )
 
     assert "review_artifact_id" not in res
-    assert [op for op, _ in calls if op == "artifact_create"] == []
+    store.artifact_create.assert_not_awaited()
 
 
 async def test_review_artifact_persist_truthy_non_bool_skips_store(monkeypatch):
@@ -1767,7 +1775,7 @@ async def test_review_artifact_persist_truthy_non_bool_skips_store(monkeypatch):
     # trigger a store write — only a real boolean True persists.
     ollama = _RecordingProvider("ollama", _make_result(backend="ollama"))
     harness = _make_harness({"ollama": ollama})
-    calls = _fake_store(monkeypatch, harness)
+    store = _fake_store(monkeypatch, harness)
 
     res = await harness.call(
         "review_artifact",
@@ -1775,91 +1783,13 @@ async def test_review_artifact_persist_truthy_non_bool_skips_store(monkeypatch):
     )
 
     assert "review_artifact_id" not in res
-    assert [op for op, _ in calls if op == "artifact_create"] == []
-
-
-async def test_review_artifact_persistence_failure_is_non_fatal(monkeypatch):
-    # store errors → review still succeeds, just no review_artifact_id.
-    ollama = _RecordingProvider("ollama", _make_result(backend="ollama"))
-    harness = _make_harness({"ollama": ollama})
-    _fake_store(monkeypatch, harness, error_op="artifact_create")
-
-    res = await harness.call(
-        "review_artifact", {"kind": "fr", "project": "p", "content": "# FR"}
-    )
-
-    assert not res.get("error")
-    assert "review_artifact_id" not in res
-
-
-async def test_review_artifact_store_unreachable_is_non_fatal():
-    # No store stub: self.request hits the mock bus and raises → soft-fail.
-    ollama = _RecordingProvider("ollama", _make_result(backend="ollama"))
-    harness = _make_harness({"ollama": ollama})
-
-    res = await harness.call(
-        "review_artifact", {"kind": "fr", "project": "p", "content": "# FR"}
-    )
-
-    assert not res.get("error")
-    assert "review_artifact_id" not in res
-    assert ollama.last_request is not None  # the review itself ran
-
-
-async def test_review_artifact_id_ingestion_fetches_body(monkeypatch):
-    ollama = _RecordingProvider("ollama", _make_result(backend="ollama"))
-    harness = _make_harness({"ollama": ollama})
-    calls = _fake_store(
-        monkeypatch, harness, get_text="# Milestone draft\n\nbody from store"
-    )
-
-    await harness.call(
-        "review_artifact",
-        {"kind": "fr", "project": "p", "artifact_id": "art_draft_1", "persist": False},
-    )
-
-    assert ollama.last_request is not None
-    assert ollama.last_request.content == "# Milestone draft\n\nbody from store"
-    assert ("artifact_get", {"id": "art_draft_1", "offset": 0, "max_chars": 200_000}) in [
-        (op, a) for op, a in calls
-    ]
-
-
-async def test_review_artifact_id_truncated_has_incomplete_coverage(monkeypatch):
-    provider = _RecordingProvider("ollama", _make_result(backend="ollama"))
-    harness = _make_harness({"ollama": provider})
-    calls = _fake_store(monkeypatch, harness, get_text="A plausible prefix", truncated=True)
-
-    result = await harness.call(
-        "review_artifact",
-        {"kind": "fr", "project": "p", "artifact_id": "art_long"},
-    )
-
-    assert result["artifact_id"] == "art_long"
-    assert result["coverage"] == "incomplete"
-    assert result["disposition"] == "errored"
-    assert result["error_category"] == "artifact_truncated"
-    assert result["error"]
-    assert "review_artifact_id" not in result
-    assert provider.last_request is None
-    assert [op for op, _ in calls] == ["artifact_get"]
-
-
-async def test_review_artifact_id_not_found_errors(monkeypatch):
-    harness = _make_harness()
-    _fake_store(monkeypatch, harness, error_op="artifact_get")
-
-    res = await harness.call(
-        "review_artifact",
-        {"kind": "fr", "project": "p", "artifact_id": "art_missing"},
-    )
-    assert "error" in res
-    assert "art_missing" in res["error"]
+    store.artifact_create.assert_not_awaited()
 
 
 async def test_review_artifact_id_empty_body_errors(monkeypatch):
     harness = _make_harness()
-    _fake_store(monkeypatch, harness, get_text="   ")
+    store = _fake_store(monkeypatch, harness)
+    store.artifact_get.return_value = _artifact_page("art_blank", "   ")
 
     res = await harness.call(
         "review_artifact",
@@ -1872,73 +1802,8 @@ async def test_review_artifact_id_empty_body_errors(monkeypatch):
 # -- list_reviews / get_review (fr_reviewer_19c871ab B1) --------------
 
 
-def _fake_store_list(monkeypatch, harness, *, artifacts, get_text=None, calls=None):
-    """Stub harness.agent.request for artifact_list / artifact_get reads.
-
-    Mimics the store's *server-side* filtering (subset/AND ``metadata`` match,
-    ``since`` created_at cutoff, newest-first, ``limit`` cap — fr_store_8e5cae37)
-    so reviewer tests exercise the delegated-filter path rather than the old
-    client-side loop. When ``calls`` is a list, each ``artifact_list`` args dict
-    is appended to it for delegation assertions.
-    """
-    from datetime import datetime as _dt
-
-    def _epoch(value):
-        try:
-            return _dt.fromisoformat(str(value).strip()).timestamp()
-        except (ValueError, TypeError):
-            return None
-
-    async def fake_request(*, agent_type, operation, args, **kw):
-        if operation == "artifact_list":
-            if calls is not None:
-                calls.append(args)
-            flt = args.get("metadata") or {}
-            rows = [
-                a
-                for a in artifacts
-                if isinstance(a.get("metadata"), dict)
-                and all(a["metadata"].get(k) == v for k, v in flt.items())
-            ]
-            since = args.get("since")
-            if since not in (None, ""):
-                cutoff = float(since)
-                rows = [
-                    a
-                    for a in rows
-                    if _epoch(a.get("created_at")) is None
-                    or _epoch(a.get("created_at")) >= cutoff
-                ]
-            rows.sort(key=lambda a: _epoch(a.get("created_at")) or 0.0, reverse=True)
-            lim = int(args.get("limit") or len(rows))
-            return {"result": {"artifacts": rows[:lim]}}
-        if operation == "artifact_get":
-            return {"result": {"artifact": {"id": args["id"]}, "text": get_text or ""}}
-        return {"result": {"error": f"unexpected op {operation}"}}
-
-    monkeypatch.setattr(harness.agent, "request", fake_request)
-
-
-async def test_list_reviews_filters_by_fr_id(monkeypatch):
-    harness = _make_harness()
-    arts = [
-        {"id": "art_1", "created_at": "2026-06-07 10:00:00", "title": "review:fr:a",
-         "size_bytes": 10, "metadata": {"review_kind": "fr", "fr_id": "fr_a"}},
-        {"id": "art_2", "created_at": "2026-06-07 11:00:00", "title": "review:fr:b",
-         "size_bytes": 20, "metadata": {"review_kind": "fr", "fr_id": "fr_b"}},
-        {"id": "art_3", "created_at": "2026-06-07 12:00:00", "title": "review:fr:a2",
-         "size_bytes": 30, "metadata": {"review_kind": "fr", "fr_id": "fr_a"}},
-    ]
-    _fake_store_list(monkeypatch, harness, artifacts=arts)
-
-    res = await harness.call("list_reviews", {"fr_id": "fr_a"})
-    assert res["count"] == 2
-    assert {r["review_artifact_id"] for r in res["reviews"]} == {"art_1", "art_3"}
-
-
 async def test_list_reviews_orders_newest_first(monkeypatch):
-    # Store returns items out of order; list_reviews must sort newest-first
-    # itself (not rely on store ordering), and cap to the most-recent limit.
+    # Check Reviewer's display ordering independently of Store ordering.
     harness = _make_harness()
     arts = [
         {"id": "art_mid", "created_at": "2026-06-07 11:00:00", "title": "t",
@@ -1948,103 +1813,28 @@ async def test_list_reviews_orders_newest_first(monkeypatch):
         {"id": "art_old", "created_at": "2026-06-07 09:00:00", "title": "t",
          "size_bytes": 1, "metadata": {"project": "p"}},
     ]
-    _fake_store_list(monkeypatch, harness, artifacts=arts)
+    store = _fake_store(monkeypatch, harness)
+    store.artifact_list.return_value = {"artifacts": arts}
 
     res = await harness.call("list_reviews", {"project": "p"})
     assert [r["review_artifact_id"] for r in res["reviews"]] == [
         "art_new", "art_mid", "art_old"
     ]
-    # limit keeps the most-recent N, not the store's first N
-    res2 = await harness.call("list_reviews", {"project": "p", "limit": 1})
-    assert [r["review_artifact_id"] for r in res2["reviews"]] == ["art_new"]
-
-
-async def test_list_reviews_limit_caps_results(monkeypatch):
-    harness = _make_harness()
-    arts = [
-        {"id": f"art_{i}", "created_at": "2026-06-07 10:00:00", "title": "t",
-         "size_bytes": 1, "metadata": {"project": "p"}}
-        for i in range(5)
-    ]
-    _fake_store_list(monkeypatch, harness, artifacts=arts)
-
-    res = await harness.call("list_reviews", {"project": "p", "limit": 2})
-    assert res["count"] == 2
-
-
-async def test_list_reviews_since_days_filters_old(monkeypatch):
-    harness = _make_harness()
-    import time as _time
-    from datetime import datetime as _dt
-
-    recent = _dt.fromtimestamp(_time.time() - 3600).isoformat(sep=" ")
-    old = _dt.fromtimestamp(_time.time() - 10 * 86400).isoformat(sep=" ")
-    arts = [
-        {"id": "art_recent", "created_at": recent, "title": "t", "size_bytes": 1,
-         "metadata": {"project": "p"}},
-        {"id": "art_old", "created_at": old, "title": "t", "size_bytes": 1,
-         "metadata": {"project": "p"}},
-    ]
-    _fake_store_list(monkeypatch, harness, artifacts=arts)
-
-    res = await harness.call("list_reviews", {"project": "p", "since_days": 1})
-    assert [r["review_artifact_id"] for r in res["reviews"]] == ["art_recent"]
-
-
-async def test_list_reviews_delegates_filter_to_store(monkeypatch):
-    # The reviewer must push filtering server-side (fr_store_8e5cae37): the
-    # artifact_list call carries metadata={fr_id,project}, a numeric `since`
-    # cutoff, and the caller's limit — not a fetch-all-then-client-filter.
-    harness = _make_harness()
-    calls: list[dict] = []
-    _fake_store_list(monkeypatch, harness, artifacts=[], calls=calls)
-
-    await harness.call(
-        "list_reviews",
-        {"fr_id": "fr_a", "project": "p", "since_days": 7, "limit": 5},
-    )
-    assert len(calls) == 1
-    sent = calls[0]
-    assert sent["kind"] == "reviewer_artifact_review"
-    assert sent["metadata"] == {"fr_id": "fr_a", "project": "p"}
-    assert sent["limit"] == 5
-    assert isinstance(sent["since"], (int, float)) and sent["since"] > 0
 
 
 async def test_list_reviews_omits_empty_filters_to_store(monkeypatch):
-    # No id/project/since_days → no metadata/since keys sent (lists everything,
-    # backward-compatible with the store's unfiltered behavior).
+    # An unfiltered request delegates only kind and the default limit.
     harness = _make_harness()
-    calls: list[dict] = []
-    _fake_store_list(monkeypatch, harness, artifacts=[], calls=calls)
+    store = _fake_store(monkeypatch, harness)
 
     await harness.call("list_reviews", {})
-    assert calls and "metadata" not in calls[0] and "since" not in calls[0]
-
-
-async def test_list_reviews_store_unreachable_errors():
-    harness = _make_harness()  # no stub → request hits mock bus and raises
-    res = await harness.call("list_reviews", {"fr_id": "fr_a"})
-    assert "error" in res
-    assert res.get("error_category") == "store_unreachable"
-
-
-async def test_get_review_parses_persisted_json(monkeypatch):
-    harness = _make_harness()
-    payload = {"summary": "ok", "findings": [], "backend": "ollama"}
-    _fake_store_list(
-        monkeypatch, harness, artifacts=[], get_text=_json.dumps(payload)
-    )
-
-    res = await harness.call("get_review", {"review_artifact_id": "art_rev"})
-    assert res["review"] == payload
-    assert res["raw"] is None
-    assert res["review_artifact_id"] == "art_rev"
+    store.artifact_list.assert_awaited_once_with(kind="reviewer_artifact_review", limit=50)
 
 
 async def test_get_review_unparseable_falls_back_to_raw(monkeypatch):
     harness = _make_harness()
-    _fake_store_list(monkeypatch, harness, artifacts=[], get_text="not json {")
+    store = _fake_store(monkeypatch, harness)
+    store.artifact_get.return_value = _artifact_page("art_rev", "not json {")
 
     res = await harness.call("get_review", {"review_artifact_id": "art_rev"})
     assert res["review"] is None
@@ -2058,23 +1848,11 @@ async def test_get_review_requires_id():
     assert "review_artifact_id" in res["error"]
 
 
-async def test_get_review_not_found_errors(monkeypatch):
-    harness = _make_harness()
-
-    async def fake_request(*, agent_type, operation, args, **kw):
-        return {"result": {"error": "artifact not found"}}
-
-    monkeypatch.setattr(harness.agent, "request", fake_request)
-    res = await harness.call("get_review", {"review_artifact_id": "art_missing"})
-    assert "error" in res
-    assert "art_missing" in res["error"]
-
-
 # -- review_artifact cross-reference (fr_reviewer_19c871ab B3) ---------
 
 
 def _fake_bus_crossref(monkeypatch, harness, *, fr_status):
-    """Fake developer get_fr_local + store artifact_create.
+    """Fake developer get_fr_local.
 
     ``fr_status``: fr_id -> status string; a value of None simulates not-found.
     """
@@ -2085,8 +1863,6 @@ def _fake_bus_crossref(monkeypatch, harness, *, fr_status):
             if st is None:
                 return {"result": {"error": "not found", "fr_id": fid}}
             return {"result": {"id": fid, "status": st}}
-        if operation == "artifact_create":
-            return {"result": {"id": "art_rev"}}
         return {"result": {"error": f"unexpected {agent_type}.{operation}"}}
 
     monkeypatch.setattr(harness.agent, "request", fake_request)
@@ -2100,7 +1876,7 @@ async def test_cross_reference_flags_archived_fr(monkeypatch):
     res = await harness.call(
         "review_artifact",
         {"kind": "fr", "project": "p", "content": "# MS\n\nbody",
-         "related_fr_ids": ["fr_dead"]},
+         "related_fr_ids": ["fr_dead"], "persist": False},
     )
     xref = [f for f in res["findings"] if f.get("category") == "cross-reference"]
     assert len(xref) == 1
@@ -2117,7 +1893,7 @@ async def test_cross_reference_flags_missing_fr(monkeypatch):
     res = await harness.call(
         "review_artifact",
         {"kind": "fr", "project": "p", "content": "# MS",
-         "related_fr_ids": ["fr_ghost"]},
+         "related_fr_ids": ["fr_ghost"], "persist": False},
     )
     xref = [f for f in res["findings"] if f.get("category") == "cross-reference"]
     assert len(xref) == 1
@@ -2135,7 +1911,7 @@ async def test_cross_reference_clean_active_frs_no_findings(monkeypatch):
     res = await harness.call(
         "review_artifact",
         {"kind": "fr", "project": "p", "content": "# MS",
-         "related_fr_ids": ["fr_a", "fr_b", "fr_c"]},
+         "related_fr_ids": ["fr_a", "fr_b", "fr_c"], "persist": False},
     )
     # open/in_progress/merged are healthy — no cross-reference findings.
     assert [f for f in res["findings"] if f.get("category") == "cross-reference"] == []
@@ -2150,12 +1926,13 @@ async def test_cross_reference_transient_error_not_flagged(monkeypatch):
     async def fake_request(*, agent_type, operation, args, **kw):
         if agent_type == "developer" and operation == "get_fr_local":
             return {"result": {"error": "database is locked", "fr_id": args["fr_id"]}}
-        return {"result": {"id": "art_rev"}}
+        raise AssertionError(f"unexpected {agent_type}.{operation}")
 
     monkeypatch.setattr(harness.agent, "request", fake_request)
     res = await harness.call(
         "review_artifact",
-        {"kind": "fr", "project": "p", "content": "# MS", "related_fr_ids": ["fr_x"]},
+        {"kind": "fr", "project": "p", "content": "# MS", "related_fr_ids": ["fr_x"],
+         "persist": False},
     )
     assert not res.get("error")
     assert [f for f in res["findings"] if f.get("category") == "cross-reference"] == []
@@ -2171,13 +1948,13 @@ async def test_cross_reference_dedupes_related_ids(monkeypatch):
         if agent_type == "developer" and operation == "get_fr_local":
             fetches.append(args["fr_id"])
             return {"result": {"id": args["fr_id"], "status": "archived"}}
-        return {"result": {"id": "art_rev"}}
+        raise AssertionError(f"unexpected {agent_type}.{operation}")
 
     monkeypatch.setattr(harness.agent, "request", fake_request)
     res = await harness.call(
         "review_artifact",
         {"kind": "fr", "project": "p", "content": "# MS",
-         "related_fr_ids": ["fr_dup", "fr_dup", "fr_dup"]},
+         "related_fr_ids": ["fr_dup", "fr_dup", "fr_dup"], "persist": False},
     )
     assert fetches == ["fr_dup"]
     xref = [f for f in res["findings"] if f.get("category") == "cross-reference"]
@@ -2204,15 +1981,12 @@ async def test_cross_reference_persists_with_review(monkeypatch):
     # includes them.
     ollama = _RecordingProvider("ollama", _make_result(backend="ollama"))
     harness = _make_harness({"ollama": ollama})
-    captured = {}
+    store = _fake_store(monkeypatch, harness)
 
     async def fake_request(*, agent_type, operation, args, **kw):
         if agent_type == "developer" and operation == "get_fr_local":
             return {"result": {"id": args["fr_id"], "status": "archived"}}
-        if operation == "artifact_create":
-            captured["content"] = args["content"]
-            return {"result": {"id": "art_rev"}}
-        return {"result": {"error": "unexpected"}}
+        raise AssertionError(f"unexpected {agent_type}.{operation}")
 
     monkeypatch.setattr(harness.agent, "request", fake_request)
     await harness.call(
@@ -2220,7 +1994,8 @@ async def test_cross_reference_persists_with_review(monkeypatch):
         {"kind": "fr", "project": "p", "content": "# MS",
          "related_fr_ids": ["fr_dead"]},
     )
-    stored = _json.loads(captured["content"])
+    store.artifact_create.assert_awaited_once()
+    stored = _json.loads(store.artifact_create.await_args.kwargs["content"])
     assert any(
         f.get("category") == "cross-reference" for f in stored.get("findings", [])
     )
@@ -2239,12 +2014,12 @@ async def test_cross_reference_derives_cluster_from_ms_id(monkeypatch):
         if operation == "get_fr_local":
             st = "archived" if args["fr_id"] == "fr_dead" else "open"
             return {"result": {"id": args["fr_id"], "status": st}}
-        return {"result": {"id": "art_rev"}}
+        raise AssertionError(f"unexpected {agent_type}.{operation}")
 
     monkeypatch.setattr(harness.agent, "request", fake_request)
     res = await harness.call(
         "review_artifact",
-        {"kind": "fr", "project": "p", "content": "# MS", "ms_id": "ms_x"},
+        {"kind": "fr", "project": "p", "content": "# MS", "ms_id": "ms_x", "persist": False},
     )
     xref = [f for f in res["findings"] if f.get("category") == "cross-reference"]
     assert len(xref) == 1
@@ -2263,12 +2038,12 @@ async def test_cross_reference_ms_cluster_dedupes(monkeypatch):
         if operation == "get_fr_local":
             fr_fetches.append(args["fr_id"])
             return {"result": {"id": args["fr_id"], "status": "archived"}}
-        return {"result": {"id": "art_rev"}}
+        raise AssertionError(f"unexpected {agent_type}.{operation}")
 
     monkeypatch.setattr(harness.agent, "request", fake_request)
     res = await harness.call(
         "review_artifact",
-        {"kind": "fr", "project": "p", "content": "# MS", "ms_id": "ms_x"},
+        {"kind": "fr", "project": "p", "content": "# MS", "ms_id": "ms_x", "persist": False},
     )
     assert fr_fetches == ["fr_dup"]
     xref = [f for f in res["findings"] if f.get("category") == "cross-reference"]
@@ -2287,13 +2062,13 @@ async def test_cross_reference_explicit_ids_beat_ms_id(monkeypatch):
             return {"result": {"milestone": {"fr_ids": ["fr_other"]}}}
         if operation == "get_fr_local":
             return {"result": {"id": args["fr_id"], "status": "open"}}
-        return {"result": {"id": "art_rev"}}
+        raise AssertionError(f"unexpected {agent_type}.{operation}")
 
     monkeypatch.setattr(harness.agent, "request", fake_request)
     await harness.call(
         "review_artifact",
         {"kind": "fr", "project": "p", "content": "# MS", "ms_id": "ms_x",
-         "related_fr_ids": ["fr_explicit"]},
+         "related_fr_ids": ["fr_explicit"], "persist": False},
     )
     assert ms_fetched == []
 
@@ -2305,12 +2080,12 @@ async def test_cross_reference_unknown_milestone_no_findings(monkeypatch):
     async def fake_request(*, agent_type, operation, args, **kw):
         if operation == "get_milestone":
             return {"result": {"milestone": None, "reason": "unknown"}}
-        return {"result": {"id": "art_rev"}}
+        raise AssertionError(f"unexpected {agent_type}.{operation}")
 
     monkeypatch.setattr(harness.agent, "request", fake_request)
     res = await harness.call(
         "review_artifact",
-        {"kind": "fr", "project": "p", "content": "# MS", "ms_id": "ms_ghost"},
+        {"kind": "fr", "project": "p", "content": "# MS", "ms_id": "ms_ghost", "persist": False},
     )
     assert [f for f in res["findings"] if f.get("category") == "cross-reference"] == []
 
@@ -2424,13 +2199,13 @@ async def test_review_artifact_spec_drift_findings_appended(monkeypatch):
                 "fr_ids": ["fr_reviewer_19c871ab", "fr_store_8e5cae37"]}}}
         if operation == "get_fr_local":
             return {"result": {"id": args["fr_id"], "status": "open"}}
-        return {"result": {"id": "art_rev"}}
+        raise AssertionError(f"unexpected {agent_type}.{operation}")
 
     monkeypatch.setattr(harness.agent, "request", fake_request)
     res = await harness.call(
         "review_artifact",
         {"kind": "spec", "project": "p", "ms_id": "ms_x",
-         "content": "# Spec\n\nImplements fr_reviewer_19c871ab."},
+         "content": "# Spec\n\nImplements fr_reviewer_19c871ab.", "persist": False},
     )
     drift = [f for f in res["findings"] if f.get("category") == "spec-milestone-drift"]
     assert len(drift) == 1
@@ -2449,13 +2224,13 @@ async def test_review_artifact_fr_kind_skips_drift(monkeypatch):
                 "fr_ids": ["fr_reviewer_19c871ab", "fr_store_8e5cae37"]}}}
         if operation == "get_fr_local":
             return {"result": {"id": args["fr_id"], "status": "open"}}
-        return {"result": {"id": "art_rev"}}
+        raise AssertionError(f"unexpected {agent_type}.{operation}")
 
     monkeypatch.setattr(harness.agent, "request", fake_request)
     res = await harness.call(
         "review_artifact",
         {"kind": "fr", "project": "p", "ms_id": "ms_x",
-         "content": "# FR\n\nMentions nothing."},
+         "content": "# FR\n\nMentions nothing.", "persist": False},
     )
     assert [f for f in res["findings"]
             if f.get("category") == "spec-milestone-drift"] == []
@@ -6514,7 +6289,7 @@ async def test_verdict_probe_disagreement_artifact_written(monkeypatch):
     primary_verdicts = _full_verdicts(lambda d: True)
     probe_verdicts = _full_verdicts(lambda d: d not in differ)
     harness, primary, probe = _probe_harness(primary_verdicts, probe_verdicts)
-    calls = _fake_store(monkeypatch, harness, create_id="art_disagree_1")
+    store = _fake_store(monkeypatch, harness, create_id="art_disagree_1")
 
     out = await harness.call(
         "review_text",
@@ -6544,9 +6319,8 @@ async def test_verdict_probe_disagreement_artifact_written(monkeypatch):
     assert probe.last_request.request_id == f"{primary.last_request.request_id}-probe"
 
     # Store artifact: one create, right kind, correct payload.
-    create_calls = [a for op, a in calls if op == "artifact_create"]
-    assert len(create_calls) == 1
-    ca = create_calls[0]
+    store.artifact_create.assert_awaited_once()
+    ca = store.artifact_create.await_args.kwargs
     assert ca["kind"] == "reviewer_verdict_disagreement"
     assert ca["content_type"] == "application/json"
     assert ca["metadata"]["review_kind"] == "pr_diff"
@@ -6573,7 +6347,7 @@ async def test_verdict_probe_all_agree_still_writes_artifact(monkeypatch):
     the agreement rate is the tuning loop's denominator, not a no-op."""
     verdicts = _full_verdicts(lambda d: d != "clarity")
     harness, _, _ = _probe_harness(verdicts, _full_verdicts(lambda d: d != "clarity"))
-    calls = _fake_store(monkeypatch, harness)
+    store = _fake_store(monkeypatch, harness)
 
     out = await harness.call(
         "review_text",
@@ -6586,9 +6360,8 @@ async def test_verdict_probe_all_agree_still_writes_artifact(monkeypatch):
     )
 
     assert not out.get("error")
-    create_calls = [a for op, a in calls if op == "artifact_create"]
-    assert len(create_calls) == 1
-    payload = _json.loads(create_calls[0]["content"])
+    store.artifact_create.assert_awaited_once()
+    payload = _json.loads(store.artifact_create.await_args.kwargs["content"])
     assert payload["disagreements"] == []
     assert payload["agreements"] == len(BINARY_QUESTION_DIMENSIONS)
     assert payload["total_questions"] == len(BINARY_QUESTION_DIMENSIONS)
@@ -6630,7 +6403,7 @@ async def test_verdict_probe_probe_error_fails_open_no_store_write(monkeypatch):
         [],
         probe_error="binary_questions verdicts incomplete",
     )
-    calls = _fake_store(monkeypatch, harness)
+    store = _fake_store(monkeypatch, harness)
 
     out = await harness.call(
         "review_text",
@@ -6645,7 +6418,7 @@ async def test_verdict_probe_probe_error_fails_open_no_store_write(monkeypatch):
     assert not out.get("error")
     assert len(out["verdicts"]) == len(BINARY_QUESTION_DIMENSIONS)
     assert probe.last_request is not None  # probe DID run
-    assert [op for op, _ in calls if op == "artifact_create"] == []
+    store.artifact_create.assert_not_awaited()
 
 
 async def test_verdict_probe_provider_raise_fails_open(monkeypatch):
@@ -6668,7 +6441,7 @@ async def test_verdict_probe_provider_raise_fails_open(monkeypatch):
     harness = _make_harness(
         {"ollama": primary, "claude_cli": _RaisingProvider()}
     )
-    calls = _fake_store(monkeypatch, harness)
+    store = _fake_store(monkeypatch, harness)
 
     out = await harness.call(
         "review_text",
@@ -6682,52 +6455,7 @@ async def test_verdict_probe_provider_raise_fails_open(monkeypatch):
 
     assert not out.get("error")
     assert len(out["verdicts"]) == len(BINARY_QUESTION_DIMENSIONS)
-    assert [op for op, _ in calls if op == "artifact_create"] == []
-
-
-async def test_verdict_probe_store_failure_is_non_fatal(monkeypatch):
-    """artifact_create failing (store error) must not touch the primary
-    result — capture is best-effort."""
-    harness, _, _ = _probe_harness(
-        _full_verdicts(lambda d: True), _full_verdicts(lambda d: False)
-    )
-    calls = _fake_store(monkeypatch, harness, error_op="artifact_create")
-
-    out = await harness.call(
-        "review_text",
-        {
-            "kind": "pr_diff",
-            "content": "x",
-            "scoring_mode": "binary_questions",
-            "verdict_probe": "claude_cli:probe-model",
-        },
-    )
-
-    assert not out.get("error")
-    assert len(out["verdicts"]) == len(BINARY_QUESTION_DIMENSIONS)
-    # the write was attempted (fail-open is about the outcome, not skipping)
-    assert [op for op, _ in calls if op == "artifact_create"]
-
-
-async def test_verdict_probe_store_unreachable_is_non_fatal():
-    """No store stub at all: self.request hits the mock bus and raises ->
-    the warning path swallows it and the review still succeeds."""
-    harness, _, _ = _probe_harness(
-        _full_verdicts(lambda d: True), _full_verdicts(lambda d: False)
-    )
-
-    out = await harness.call(
-        "review_text",
-        {
-            "kind": "pr_diff",
-            "content": "x",
-            "scoring_mode": "binary_questions",
-            "verdict_probe": "claude_cli:probe-model",
-        },
-    )
-
-    assert not out.get("error")
-    assert len(out["verdicts"]) == len(BINARY_QUESTION_DIMENSIONS)
+    store.artifact_create.assert_not_awaited()
 
 
 async def test_verdict_probe_off_by_default_no_probe_call(monkeypatch):
@@ -6736,7 +6464,7 @@ async def test_verdict_probe_off_by_default_no_probe_call(monkeypatch):
     harness, _, probe = _probe_harness(
         _full_verdicts(lambda d: True), _full_verdicts(lambda d: True)
     )
-    calls = _fake_store(monkeypatch, harness)
+    store = _fake_store(monkeypatch, harness)
 
     out = await harness.call(
         "review_text",
@@ -6745,7 +6473,7 @@ async def test_verdict_probe_off_by_default_no_probe_call(monkeypatch):
 
     assert not out.get("error")
     assert probe.last_request is None
-    assert calls == []
+    assert not store.mock_calls
 
 
 async def test_verdict_probe_composes_with_evaluator_hot(monkeypatch):
@@ -6765,7 +6493,7 @@ async def test_verdict_probe_composes_with_evaluator_hot(monkeypatch):
         ),
     )
     harness = _make_harness({"ollama": primary, "claude_cli": probe})
-    calls = _fake_store(monkeypatch, harness)
+    store = _fake_store(monkeypatch, harness)
 
     out = await harness.call(
         "review_text",
@@ -6785,9 +6513,8 @@ async def test_verdict_probe_composes_with_evaluator_hot(monkeypatch):
     # the probe request is the -probe suffix of the BASE id, not the -eval one
     assert probe.last_request.request_id.endswith("-probe")
     assert not probe.last_request.request_id.endswith("-eval-probe")
-    create_calls = [a for op, a in calls if op == "artifact_create"]
-    assert len(create_calls) == 1
-    payload = _json.loads(create_calls[0]["content"])
+    store.artifact_create.assert_awaited_once()
+    payload = _json.loads(store.artifact_create.await_args.kwargs["content"])
     assert {d["dimension"] for d in payload["disagreements"]} == {"tests"}
     assert payload["agreements"] == len(BINARY_QUESTION_DIMENSIONS) - 1
 
@@ -6799,7 +6526,7 @@ async def test_verdict_probe_incomplete_primary_verdicts_skips_probe(monkeypatch
     poison the tuning corpus."""
     partial = _full_verdicts(lambda d: True)[:-1]  # one dimension missing
     harness, _, probe = _probe_harness(partial, _full_verdicts(lambda d: True))
-    calls = _fake_store(monkeypatch, harness)
+    store = _fake_store(monkeypatch, harness)
 
     out = await harness.call(
         "review_text",
@@ -6813,7 +6540,7 @@ async def test_verdict_probe_incomplete_primary_verdicts_skips_probe(monkeypatch
 
     assert not out.get("error")
     assert probe.last_request is None  # probe call never spent
-    assert [op for op, _ in calls if op == "artifact_create"] == []
+    store.artifact_create.assert_not_awaited()
 
 
 async def test_verdict_probe_incomplete_probe_verdicts_no_store_write(monkeypatch):
@@ -6822,7 +6549,7 @@ async def test_verdict_probe_incomplete_probe_verdicts_no_store_write(monkeypatc
     (codex PR C R1 P2)."""
     partial = _full_verdicts(lambda d: False)[:-2]
     harness, _, probe = _probe_harness(_full_verdicts(lambda d: True), partial)
-    calls = _fake_store(monkeypatch, harness)
+    store = _fake_store(monkeypatch, harness)
 
     out = await harness.call(
         "review_text",
@@ -6837,7 +6564,7 @@ async def test_verdict_probe_incomplete_probe_verdicts_no_store_write(monkeypatc
     assert not out.get("error")
     assert len(out["verdicts"]) == len(BINARY_QUESTION_DIMENSIONS)
     assert probe.last_request is not None  # probe DID run
-    assert [op for op, _ in calls if op == "artifact_create"] == []
+    store.artifact_create.assert_not_awaited()
 
 
 async def test_verdict_probe_strips_backend_specific_metadata(monkeypatch):

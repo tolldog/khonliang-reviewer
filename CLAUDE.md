@@ -15,6 +15,8 @@ When working here:
   `khonliang-researcher`. Reviewer reads cached repo profiles from the
   researcher's knowledge store.
 - Keep transport and skill registration contracts in `khonliang-bus-lib`.
+- Store owns artifacts. Use the typed `StoreClient` for artifact reads and
+  writes; create review history and verdict disagreements with atomic holds.
 - `config.yaml`, SQLite `reviewer.db`, logs, and machine-specific paths stay
   local (git-ignored).
 

@@ -15,7 +15,7 @@ Prioritize findings in this order:
    subclasses must honor the interface; serialized shapes must stay
    compatible with the library's dataclasses.
 3. Context economy. Large diffs, profile summaries, and review outputs should
-   flow through bus artifacts rather than inline context whenever possible.
+   flow through Store artifacts rather than inline context whenever possible.
 4. Dependency discipline. Keep runtime deps thin; avoid pulling in a large
    library to cover one narrow behavior.
 5. Test coverage for provider behavior (mocked transports), rule-table
