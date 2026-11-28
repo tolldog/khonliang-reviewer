@@ -34,6 +34,7 @@ import time
 import typing
 import uuid
 from datetime import datetime
+from functools import cached_property
 from pathlib import Path
 from typing import Any
 
@@ -45,10 +46,12 @@ from khonliang_reviewer import (
     ReviewFinding,
     ReviewRequest,
     ReviewResult,
+    ReviewProvider,
     UsageEvent,
     Verdict,
     severity_rank,
 )
+from khonliang_reviewer.review_integrity import IndependencePolicy, load_policy
 
 from reviewer.distill import run_pipeline
 from reviewer.rules.distill import Audience, BodyMode, DedupStrategy
@@ -68,6 +71,7 @@ from reviewer.config.repo import (
 from dispatcher_lib import DispatcherClient
 
 from reviewer.github_client import GithubClientError, ReviewerGithubClient
+from reviewer.receipt_evidence import PRReviewEvidence, authorship, candidate_model
 from reviewer.providers import (
     ClaudeCliProvider,
     ClaudeCliProviderConfig,
@@ -1502,6 +1506,7 @@ class ReviewerAgent(BaseAgent):
         registry: ProviderRegistry | None = None,
         usage_store: UsageStore | None = None,
         github_client: ReviewerGithubClient | None = None,
+        github_app_client: ReviewerGithubClient | None = None,
         **kwargs: Any,
     ):
         super().__init__(**kwargs)
@@ -1513,16 +1518,16 @@ class ReviewerAgent(BaseAgent):
         self._cached_store: UsageStore | None = None
         self._injected_github = github_client
         self._cached_github: ReviewerGithubClient | None = None
+        self._injected_github_app = github_app_client
 
     async def start(self) -> None:
         """Eager-init the usage store so the SQLite file lands on launch.
 
         Operators rely on seeing ``data/reviewer.db`` appear as soon as
         the agent boots (for tailing, backups, monitoring) rather than
-        waiting for the first skill call to create it lazily. The
-        selector + github client stay lazy — provider construction can
-        be expensive (Ollama HTTP client, Claude CLI probe) and is only
-        worth paying for when a review actually runs.
+        waiting for the first skill call to create it lazily.
+        The separate GitHub App client loads its PEM eagerly; the regular
+        GitHub client and provider selector stay lazy.
         """
         # _ensure_usage_store is idempotent; tests that inject an
         # in-memory store skip the filesystem touch entirely.
@@ -1530,6 +1535,7 @@ class ReviewerAgent(BaseAgent):
             self._ensure_usage_store()
         except Exception as exc:
             logger.warning("reviewer usage store init failed at start(): %s", exc)
+        _ = self._github_app
         await super().start()
 
     # -- skill surface -------------------------------------------------
@@ -1932,6 +1938,12 @@ class ReviewerAgent(BaseAgent):
 
     @handler("review_text")
     async def handle_review_text(self, args: dict[str, Any]) -> dict[str, Any]:
+        return await self._review_text(args)
+
+    async def _review_text(
+        self, args: dict[str, Any], *, evidence: PRReviewEvidence | None = None,
+        unit: str = "",
+    ) -> dict[str, Any]:
         kind = str(args.get("kind") or "").strip()
         if not kind:
             return {"error": "kind is required"}
@@ -2042,6 +2054,8 @@ class ReviewerAgent(BaseAgent):
                 # Provider is caller-pinned, but distill shaping still
                 # comes from the audience rule table.
                 base_distill = decide_distill(effective_audience, kind)
+                if evidence is not None:
+                    evidence.independent(candidate_model(provider, chosen_model), report=True)
             else:
                 # One rule-table query yields both the provider decision
                 # AND the audience-shaped distill config — callers never
@@ -2055,9 +2069,21 @@ class ReviewerAgent(BaseAgent):
                         latency_priority=latency_priority,
                     )
                 )
-                provider, chosen_model = selector.select(
-                    backend=decision.backend, model=decision.model
-                )
+                if evidence is not None:
+                    candidate = await self._independent_local_candidate(
+                        selector, decision.backend, decision.model, evidence,
+                    )
+                    if candidate is None:
+                        return {
+                            "disposition": "advisory",
+                            "summary": "No available independent local reviewer.",
+                            "findings": [],
+                        }
+                    provider, chosen_model = candidate
+                else:
+                    provider, chosen_model = selector.select(
+                        backend=decision.backend, model=decision.model
+                    )
                 selection_reason = f"rule-table: {decision.reason}"
                 # Operator opt-out (codex round-3 P1): the rule table's
                 # local-tier rows are code constants, so an operator who
@@ -2067,7 +2093,7 @@ class ReviewerAgent(BaseAgent):
                 # default-routed local reviews. Scoped to tabbyapi
                 # decisions (every tabbyapi row IS a local-tier row);
                 # cloud/claude escalation rows are untouched.
-                if getattr(provider, "name", "") == "tabbyapi":
+                if evidence is None and getattr(provider, "name", "") == "tabbyapi":
                     configured = str(
                         self._load_config().get("default_provider") or ""
                     ).strip()
@@ -2101,7 +2127,8 @@ class ReviewerAgent(BaseAgent):
                 # caller who explicitly pins ``backend=tabbyapi`` gets the
                 # honest error, not a silent substitution.
                 if (
-                    getattr(provider, "name", "") == "tabbyapi"
+                    evidence is None
+                    and getattr(provider, "name", "") == "tabbyapi"
                     and hasattr(provider, "is_available")
                     and "ollama" in selector.providers
                     and not await provider.is_available()
@@ -2157,6 +2184,8 @@ class ReviewerAgent(BaseAgent):
             **_strip_reserved_metadata(_as_dict(args.get("metadata"))),
             "model": chosen_model,
         }
+        if evidence is not None:
+            metadata["_khonliang_receipt_review"] = True
         # ``num_ctx`` is plumbed through metadata so providers that
         # care about it (Ollama) can read it without changing the
         # ReviewRequest dataclass shape. Other backends ignore it.
@@ -2426,6 +2455,9 @@ class ReviewerAgent(BaseAgent):
             )
         else:
             result = await provider.review(request)
+
+        if evidence is not None:
+            evidence.record(unit, result)
 
         # Evaluator-hot pass (fr_reviewer_cb081fa8 second cut). Runs
         # AFTER consensus consolidation but BEFORE severity_floor —
@@ -3151,6 +3183,7 @@ class ReviewerAgent(BaseAgent):
         metadata: Any,
         artifact_paths: list[str],
         args: dict[str, Any],
+        evidence: PRReviewEvidence | None,
     ) -> dict[str, Any]:
         """Review each changed artifact/spec file (full doc, spec rubric) and
         aggregate into one review_result for the shared GitHub post path.
@@ -3178,23 +3211,33 @@ class ReviewerAgent(BaseAgent):
                 )
                 continue
             try:
-                sub = await self.handle_review_artifact(
-                    {
-                        "kind": "spec",
-                        "project": repo,
-                        "content": content,
-                        "persist": False,
-                        "metadata": {
-                            "repo": repo,
-                            "pr_number": pr_number,
-                            "path": path,
-                            "base_sha": metadata.base_sha,
-                            "head_sha": metadata.head_sha,
-                        },
-                        "backend": args.get("backend") or "",
-                        "model": args.get("model"),
-                    }
-                )
+                if evidence is not None and (
+                    "\ufffd" in content or content.startswith("version https://git-lfs.github.com/spec/v1")
+                ):
+                    evidence.add("artifact_content_unverified")
+                artifact_args = {
+                    "kind": "spec",
+                    "project": repo,
+                    "content": content,
+                    "persist": False,
+                    "metadata": {
+                        "repo": repo,
+                        "pr_number": pr_number,
+                        "path": path,
+                        "base_sha": metadata.base_sha,
+                        "head_sha": metadata.head_sha,
+                    },
+                    "backend": args.get("backend") or "",
+                    "model": args.get("model"),
+                }
+                if evidence is None:
+                    sub = await self.handle_review_artifact(artifact_args)
+                else:
+                    sub = await self._review_artifact(
+                        artifact_args, evidence=evidence, unit=f"spec:{path}",
+                    )
+                    if sub.get("disposition") == "advisory":
+                        return sub
             except Exception as exc:
                 entry.update(
                     status="failed",
@@ -3308,11 +3351,32 @@ class ReviewerAgent(BaseAgent):
             metadata = await github.get_pr_metadata(repo, pr_number)
             if not metadata.base_sha or not metadata.head_sha:
                 raise GithubClientError("PR metadata is missing its base or head SHA")
-            diff = await github.get_pr_diff(
-                repo, base_sha=metadata.base_sha, head_sha=metadata.head_sha
-            )
+            snapshot = {"base_sha": metadata.base_sha, "head_sha": metadata.head_sha}
+            diff = await github.get_pr_diff(repo, **snapshot)
         except GithubClientError as exc:
             return {"error": f"github fetch failed: {exc}"}
+
+        app = self._github_app
+        evidence = None
+        reason_codes = {} if app is not None else {"no_receipt_issuer": None}
+        try:
+            comparison = await github.get_pr_comparison(repo, **snapshot)
+        except GithubClientError as exc:
+            logger.warning("reviewer.pr: lineage unavailable: %s", exc)
+            comparison = None
+            reason_codes["need_lineage"] = None
+        digest, authors = authorship(comparison.messages) if comparison else ("", ())
+
+        if app is not None:
+            evidence = PRReviewEvidence(self._independence_policy(), authors, reason_codes)
+            if evidence.policy is None:
+                evidence.add("no_independence_policy")
+            if comparison is not None and not comparison.covers_diff(diff):
+                evidence.add("diff_coverage_unverified")
+            if args.get("instructions"):
+                evidence.add("custom_instructions")
+            if dry_run:
+                evidence.add("dry_run")
 
         # Per-file routing (fr_reviewer_19c871ab + fr_reviewer_f6afdca9):
         # artifact/spec files (specs/*.md) go through the artifact-review
@@ -3324,9 +3388,10 @@ class ReviewerAgent(BaseAgent):
         #                  via artifact pipeline, results merged
         changed_paths = _diff_changed_paths(diff)
         artifact_paths = [p for p in changed_paths if _is_artifact_pr_file(p)]
+        expected_units = len(artifact_paths)
         if changed_paths and len(artifact_paths) == len(changed_paths):
             review_result = await self._review_pr_artifacts(
-                repo, pr_number, metadata, artifact_paths, args
+                repo, pr_number, metadata, artifact_paths, args, evidence,
             )
         else:
             # Code review over the diff — with artifact-file sections removed
@@ -3339,6 +3404,7 @@ class ReviewerAgent(BaseAgent):
             )
             code_result: dict[str, Any] | None = None
             if code_diff.strip():
+                expected_units += 1
                 # Feed the diff into review_text via the shared path so
                 # selector, rule table, severity_floor, and usage recording all
                 # run exactly once, regardless of which entry skill was called.
@@ -3361,13 +3427,22 @@ class ReviewerAgent(BaseAgent):
                     # the structured error on an unknown mode.
                     "scoring_mode": args.get("scoring_mode") or "",
                 }
-                code_result = await self.handle_review_text(review_args)
-                if code_result.get("error"):
-                    return code_result
+                if evidence is None:
+                    code_result = await self.handle_review_text(review_args)
+                else:
+                    code_result = await self._review_text(
+                        review_args, evidence=evidence, unit="diff",
+                    )
+                if code_result.get("disposition") != "posted" or code_result.get("error"):
+                    if code_result.get("disposition") != "advisory":
+                        reason_codes["incomplete_review"] = None
+                    return {**code_result, "pr": metadata.to_dict(), "reason_codes": list(reason_codes)}
             if artifact_paths:
                 artifact_result = await self._review_pr_artifacts(
-                    repo, pr_number, metadata, artifact_paths, args
+                    repo, pr_number, metadata, artifact_paths, args, evidence,
                 )
+                if artifact_result.get("disposition") == "advisory":
+                    return {**artifact_result, "pr": metadata.to_dict(), "reason_codes": list(reason_codes)}
                 parts = [code_result, artifact_result] if code_result else [artifact_result]
                 review_result = _merge_review_results(*parts)
             else:
@@ -3377,19 +3452,38 @@ class ReviewerAgent(BaseAgent):
                     "disposition": "posted",
                     "error": "",
                 }
-        # ReviewResult.to_dict() always carries an ``error`` key (empty
-        # string when the review succeeded). Early-return only on a
-        # truthy error message.
-        if review_result.get("error"):
-            return {**review_result, "pr": metadata.to_dict()}
+        if review_result.get("error") or review_result.get("disposition") != "posted":
+            if review_result.get("disposition") != "advisory":
+                reason_codes["incomplete_review"] = None
+            return {**review_result, "pr": metadata.to_dict(), "reason_codes": list(reason_codes)}
+
+        receipt = None
+        if evidence is not None and comparison is not None:
+            receipt = evidence.receipt(
+                request_id=_generate_request_id(),
+                repo_id=metadata.repo_id, pr_number=pr_number,
+                head_sha=metadata.head_sha, base_sha=metadata.base_sha,
+                merge_base_sha=comparison.merge_base_sha,
+                digest=digest, expected=expected_units,
+            )
 
         posted_body, posted_comments = _format_for_github(review_result)
+        # The rendered prose is model-controlled; never post an embedded
+        # marker supplied by the model, even through the advisory client.
+        posted_body = posted_body.replace("khonliang-review-receipt", "khonliang-review&#45;receipt")
+        receipt_block = ""
+        if receipt is not None:
+            # Append the only runtime-generated block.
+            receipt_block = receipt.to_block()
+            posted_body += f"\n\n{receipt_block}"
+            event = "COMMENT"
 
         if dry_run:
             return {
                 **review_result,
                 "disposition": "dry_run",
                 "pr": metadata.to_dict(),
+                "reason_codes": list(reason_codes),
                 "github": {
                     "dry_run": True,
                     "body": posted_body,
@@ -3405,19 +3499,24 @@ class ReviewerAgent(BaseAgent):
                 **review_result,
                 "pr": metadata.to_dict(),
                 "disposition": "errored",
+                "reason_codes": [*reason_codes, "revision_check_failed"],
                 "error": f"github revision check failed: {exc}",
             }
-        if (current.base_sha, current.head_sha) != (metadata.base_sha, metadata.head_sha):
+        if (current.base_sha, current.head_sha, current.repo_id) != (
+            metadata.base_sha, metadata.head_sha, metadata.repo_id,
+        ):
             return {
                 **review_result,
                 "pr": metadata.to_dict(),
-                "disposition": "errored",
+                "disposition": "stale",
+                "reason_codes": [*reason_codes, "stale_pr_revision"],
                 "error_category": "stale_pr_revision",
                 "error": "PR base or head changed during review; review was not posted",
             }
 
+        submitter = app if receipt is not None else github
         try:
-            submitted = await github.submit_review(
+            submitted = await submitter.submit_review(
                 repo,
                 pr_number,
                 body=posted_body,
@@ -3425,20 +3524,36 @@ class ReviewerAgent(BaseAgent):
                 event=event,
                 commit_sha=metadata.head_sha,
             )
+            if receipt is not None and (
+                submitted.id <= 0 or submitted.state != "COMMENTED"
+                or submitted.commit_id != metadata.head_sha or not submitted.submitted_at
+                or receipt_block not in submitted.body
+            ):
+                raise GithubClientError("GitHub did not confirm a submitted review at the pinned head")
         except GithubClientError as exc:
             return {
                 **review_result,
                 "pr": metadata.to_dict(),
                 "disposition": "errored",
+                "reason_codes": [*reason_codes, "github_post_failed"],
                 "error": f"github post failed: {exc}",
             }
 
+        github_review = submitted.to_dict()
+        if receipt is not None:
+            github_review.pop("body", None)
         return {
             **review_result,
             "pr": metadata.to_dict(),
+            "reason_codes": list(reason_codes),
+            **({"receipt": {
+                "review_id": submitted.id,
+                "disposition": receipt.disposition,
+                "policy_id": receipt.policy_id,
+            }} if receipt is not None else {}),
             "github": {
                 "dry_run": False,
-                "review": submitted.to_dict(),
+                "review": github_review,
                 "inline_comments_posted": len(posted_comments),
                 "event": event,
             },
@@ -3642,6 +3757,12 @@ class ReviewerAgent(BaseAgent):
 
     @handler("review_artifact")
     async def handle_review_artifact(self, args: dict[str, Any]) -> dict[str, Any]:
+        return await self._review_artifact(args)
+
+    async def _review_artifact(
+        self, args: dict[str, Any], *, evidence: PRReviewEvidence | None = None,
+        unit: str = "",
+    ) -> dict[str, Any]:
         """Review a planning artifact (FR / spec / milestone) as a full document.
 
         Sibling to ``review_diff``/``review_pr`` for the artifact-review
@@ -3719,7 +3840,10 @@ class ReviewerAgent(BaseAgent):
         forwarded["kind"] = kind
         forwarded["content"] = content
         forwarded["metadata"] = metadata
-        result = await self.handle_review_text(forwarded)
+        result = (
+            await self.handle_review_text(forwarded) if evidence is None
+            else await self._review_text(forwarded, evidence=evidence, unit=unit)
+        )
 
         # Deterministic cross-reference findings for any FR ids the artifact
         # references (e.g. a milestone's cluster). Appended post-distill so the
@@ -4092,6 +4216,75 @@ class ReviewerAgent(BaseAgent):
         if self._cached_github is None:
             self._cached_github = ReviewerGithubClient()
         return self._cached_github
+
+    def _operator_path(self, value: str) -> Path:
+        path = Path(value).expanduser()
+        return Path(self.config_path).parent / path if not path.is_absolute() else path
+
+    @cached_property
+    def _github_app(self) -> ReviewerGithubClient | None:
+        if self._injected_github_app is not None:
+            return self._injected_github_app
+        cfg = self._load_config().get("github_app")
+        if cfg is None:
+            return None
+        try:
+            app_id = cfg["app_id"]
+            installation_id = cfg["installation_id"]
+            if any(type(value) is not int or value <= 0 for value in (app_id, installation_id)):
+                raise ValueError("GitHub App IDs must be positive integers")
+            return ReviewerGithubClient.for_app(
+                app_id=app_id, installation_id=installation_id,
+                private_key=self._operator_path(cfg["private_key_path"]).read_text(),
+            )
+        except (ImportError, OSError, KeyError, TypeError, ValueError):
+            raise ValueError("invalid github_app configuration or unreadable PEM") from None
+
+    def _independence_policy(self) -> IndependencePolicy | None:
+        import yaml
+
+        path = _as_dict(self._load_config().get("review_integrity")).get("policy_path")
+        if not path:
+            return None
+        try:
+            with self._operator_path(path).open() as stream:
+                policy = load_policy(yaml.safe_load(stream))
+            if policy.mode != "different_vendor":
+                raise ValueError("review integrity requires different_vendor")
+            return policy
+        except (OSError, TypeError, ValueError, yaml.YAMLError) as exc:
+            logger.warning("reviewer.pr: independence policy unavailable: %s", exc)
+            return None
+
+    async def _independent_local_candidate(
+        self, selector: ProviderSelector, backend: str, model: str,
+        evidence: PRReviewEvidence,
+    ) -> tuple[ReviewProvider, str] | None:
+        # Preserve the operator's local preference and rule-table model,
+        # then consider the two built-in local backends' configured defaults.
+        configured = self._load_config().get("default_provider")
+        if backend == "tabbyapi" and configured == "ollama":
+            backend, model = configured, None
+        checked: dict[str, None] = {}
+        for name, pin in dict.fromkeys(((backend, model), ("tabbyapi", None), ("ollama", None))):
+            if name not in ("tabbyapi", "ollama") or name not in selector.providers:
+                continue
+            provider, chosen = selector.select(backend=name, model=pin)
+            candidate = candidate_model(provider, chosen)
+            if candidate in checked or candidate.endswith(":cloud"):
+                continue
+            checked[candidate] = None
+            if not evidence.independent(candidate):
+                continue
+            available = getattr(provider, "is_available", None)
+            if available is None or await available():
+                return provider, chosen
+        for candidate in checked:
+            evidence.independent(candidate, report=True)
+        if not checked and evidence.policy is not None:
+            evidence.independent("", report=True)
+        evidence.add("no_eligible_reviewer")
+        return None
 
     def _ensure_usage_store(self) -> UsageStore:
         if self._injected_store is not None:

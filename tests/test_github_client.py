@@ -10,6 +10,7 @@ injection point lets tests swap in a fake that the client calls into.
 from __future__ import annotations
 
 from typing import Any
+from types import SimpleNamespace
 
 import pytest
 
@@ -315,3 +316,61 @@ def test_lazy_client_no_kwargs_when_token_missing(monkeypatch):
     client._client()
 
     assert captured == [{"args": (), "kwargs": {}}]
+
+
+async def test_pinned_compare_paginates_and_verifies_diff_coverage():
+    base, head, merge_base = "a" * 40, "b" * 40, "c" * 40
+    commits = {
+        f"{i:040x}": SimpleNamespace(message=f"commit {i}") for i in range(250)
+    }
+    commits[head] = SimpleNamespace(message="head")
+    expected = list(commits)
+    calls = []
+
+    async def compare(owner, repo, revision, *, page, per_page):
+        calls.append((owner, repo, revision, page, per_page))
+        return SimpleNamespace(parsed_data=SimpleNamespace(
+            base_commit=SimpleNamespace(sha=base),
+            merge_base_commit=SimpleNamespace(sha=merge_base),
+            total_commits=len(commits),
+            commits=[
+                SimpleNamespace(sha=sha, commit=commits[sha])
+                for sha in expected[(page - 1) * per_page : page * per_page]
+            ],
+            files=[SimpleNamespace(filename="f", patch="@@ -1 +1 @@\n-old\n+new", additions=1, deletions=1)]
+            if page == 1 else None,
+        ))
+
+    gh = SimpleNamespace(rest=SimpleNamespace(repos=SimpleNamespace(async_compare_commits=compare)))
+    comparison = await ReviewerGithubClient(gh_client=gh).get_pr_comparison(
+        "owner/repo", base_sha=base, head_sha=head,
+    )
+
+    assert calls == [("owner", "repo", f"{base}...{head}", page, 100) for page in (1, 2, 3)]
+    assert comparison.merge_base_sha == merge_base
+    assert comparison.messages == {sha: commit.message for sha, commit in commits.items()}
+    assert comparison.covers_diff("diff --git a/f b/f\n@@ -1 +1 @@\n-old\n+new\n")
+    assert not comparison.covers_diff("diff --git a/f b/f\n@@ -1 +1 @@\n-old\n")
+
+
+def test_app_client_does_not_discover_user_token(monkeypatch):
+    import githubkit
+
+    def user_token():
+        pytest.fail("App client cannot consult user credentials")
+
+    monkeypatch.setattr("reviewer.credentials.get_github_token", user_token)
+    strategy = object()
+    calls = []
+
+    def app_auth(**kwargs):
+        calls.append(kwargs)
+        return strategy
+
+    gh = object()
+    monkeypatch.setattr(githubkit, "AppInstallationAuthStrategy", app_auth)
+    monkeypatch.setattr(githubkit, "GitHub", lambda *, auth: gh if auth is strategy else None)
+    client = ReviewerGithubClient.for_app(app_id=1, installation_id=2, private_key="PEM")
+
+    assert client._client() is client._client() is gh
+    assert calls == [{"app_id": 1, "installation_id": 2, "private_key": "PEM"}]

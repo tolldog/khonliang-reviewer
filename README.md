@@ -236,6 +236,40 @@ captured head. `artifact_reviews` lists per-spec outcomes and backend/model
 when known. A failed spec makes the overall review errored and prevents posting;
 any completed findings remain available in the result.
 
+### Independent PR review receipts
+
+Configure `github_app.app_id`, `github_app.installation_id`, and
+`github_app.private_key_path` to enable receipt issuance. Install a dedicated
+GitHub App with **Pull requests: read/write**, **Contents: read** and
+**Metadata: read** on the repositories Reviewer serves. Keep its PEM outside
+all checkouts, readable only by Reviewer. The PEM is loaded at startup;
+restart to rotate it. Developer should trust the App's **bot account ID**,
+not the App or installation ID. Reviewer never uses the user token to post
+a receipt.
+
+Set `review_integrity.policy_path` in both services to the same operator-owned
+YAML file (see `independence-policy.example.yaml`). Relative paths are resolved
+from each service's configuration file. `different_vendor` compares upstream
+model vendors, not the transport; unknown models, missing/malformed author
+trailers, and unattested human trailers cannot establish independence. With
+the App enabled, automatic selection considers independent local candidates,
+without escalating to cloud. A caller pin may still run an advisory review if
+it fails independence.
+
+Reviewer binds a receipt to every commit in the paginated, pinned base/head
+comparison, its merge base, the numeric repository ID, and the completed diff
+and spec passes. Receipt-capable Ollama paths use engine-reported identity and
+completion metadata (also when routed through Dispatcher); results without
+equivalent evidence from other providers are advisory. Truncated or incomplete
+coverage, custom instructions, and dry runs do not issue receipts. Blocking
+`concern` findings are evaluated before display filtering.
+
+Successful issuance returns `receipt.review_id`, `receipt.disposition`, and
+`receipt.policy_id`. The block is attached to a submitted `COMMENTED` review
+at the pinned head; it is not a GitHub approval. If the App is absent, ordinary
+review posting continues with `reason_codes: ["no_receipt_issuer"]` (plus any
+other diagnostics). A changed head or base returns `stale` without posting.
+
 `review_artifact` refuses to review a truncated store artifact and returns
 `coverage: "incomplete"` and `error_category: "artifact_truncated"` without
 running or persisting a review.
