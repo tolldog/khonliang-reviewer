@@ -48,6 +48,7 @@ from reviewer.providers._prompt import (
     parse_verdicts,
     validate_verdict_coverage,
 )
+from reviewer.receipt_evidence import ObservedReviewResult
 
 
 logger = logging.getLogger(__name__)
@@ -236,6 +237,9 @@ class OllamaProvider(ReviewProvider):
         # 4. ``None`` — let Ollama apply the model's documented
         #    default. Only fires when (1)-(3) all return None.
         num_ctx_override = _resolve_num_ctx(request, self.config, prompt)
+        receipt_review = request.metadata.get("_khonliang_receipt_review") is True
+        if receipt_review and num_ctx_override is None:
+            num_ctx_override = _NUM_CTX_DEFAULT
         # Default to JSON-constrained decoding: the review schema is JSON
         # and _parse_response errors on non-JSON. ``format`` on the NATIVE
         # endpoint actually constrains the grammar (the OpenAI-compat
@@ -346,13 +350,16 @@ class OllamaProvider(ReviewProvider):
                 )
 
         duration_ms = _elapsed_ms(started_mono)
+        compat = _native_to_compat(native)
         result = _parse_response(
-            _native_to_compat(native),
+            compat,
             request=request,
             model=model,
             started_wall=started_wall,
             duration_ms=duration_ms,
         )
+        if receipt_review and isinstance(result, ObservedReviewResult) and isinstance(native, dict):
+            result.observe_ollama(native, prompt, num_ctx_override, _extract_message_content(compat))
         # Truncation heuristic: a large input that produced a tiny
         # output is the silent-truncation signature observed in
         # bug_reviewer_663d0d62 (``output_tokens=8`` with
@@ -815,7 +822,7 @@ def _parse_response(
         disposition="posted",
     )
 
-    return ReviewResult(
+    return ObservedReviewResult(
         request_id=request.request_id,
         summary=summary,
         findings=findings,

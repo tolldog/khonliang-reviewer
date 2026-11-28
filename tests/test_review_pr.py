@@ -16,13 +16,16 @@ from khonliang_reviewer import (
     ReviewResult,
     UsageEvent,
 )
+from khonliang_reviewer.review_integrity import AuthorTrailer, ReviewReceiptV1, lineage_digest
 from reviewer.agent import ReviewerAgent, _format_for_github
 from reviewer.github_client import (
     GithubClientError,
     GithubNotFoundError,
     PRMetadata,
+    PRComparison,
     SubmittedReview,
 )
+from reviewer.receipt_evidence import ObservedReviewResult
 from reviewer.selector import ProviderSelector, SelectorConfig
 
 
@@ -333,6 +336,9 @@ class _FakeGithub:
             raise self._diff_error
         return self._diff
 
+    async def get_pr_comparison(self, repo: str, *, base_sha: str, head_sha: str) -> PRComparison:
+        return PRComparison(base_sha, {}, {})
+
     async def submit_review(
         self, repo: str, pr_number: int, *, body: str, comments, event, commit_sha=None
     ) -> SubmittedReview:
@@ -348,7 +354,7 @@ class _FakeGithub:
                 "commit_sha": commit_sha,
             }
         )
-        return self._submit_result
+        return replace(self._submit_result, body=body)
 
 
 def _make_harness(
@@ -418,6 +424,9 @@ async def test_review_pr_fetches_reviews_and_posts():
     assert result["github"]["inline_comments_posted"] == 1
     assert result["github"]["review"]["id"] == 999
     assert result["pr"]["title"] == "Test PR"
+    assert result["reason_codes"] == ["no_receipt_issuer"]
+    assert "receipt" not in result
+    assert "khonliang-review-receipt" not in call["body"]
 
 
 async def test_review_pr_dry_run_does_not_post():
@@ -825,7 +834,7 @@ async def test_review_pr_does_not_post_if_snapshot_moves_before_submission(moved
     assert github.file_fetches == [(path, "abc123")]
     assert claude.last_request.content == "# Spec\n\noriginal snapshot"
     assert result["pr"][moved] != "789abc"
-    assert result["disposition"] == "errored"
+    assert result["disposition"] == "stale"
     assert result["error_category"] == "stale_pr_revision"
     assert not github.submit_calls
 
@@ -1070,3 +1079,237 @@ def test_merge_review_results_carries_verdicts_from_first_bearing_part():
     assert merged["verdicts"] == verdicts
     # absent everywhere -> absent in the merge (holistic shape unchanged)
     assert "verdicts" not in _merge_review_results(spec, {"summary": "s2", "findings": []})
+
+
+_AUTHOR = "Khonliang-Author-v1: kind=model; model=anthropic/claude-sonnet; client=omp/1"
+_PR_ARGS = {"repo": "tolldog/example", "pr_number": 42}
+
+
+class _ReceiptGithub(_FakeGithub):
+    def __init__(self, *, trailer=_AUTHOR, **kwargs):
+        super().__init__(**kwargs)
+        self._metadata = replace(
+            self._metadata, repo_id=123, base_sha="a" * 40, head_sha="b" * 40,
+        )
+        self._submit_result = replace(
+            self._submit_result, commit_id=self._metadata.head_sha,
+            submitted_at="2026-11-27T00:00:00Z",
+        )
+        self.comparison = PRComparison(
+            "c" * 40, {self._metadata.head_sha: f"feature\n\n{trailer}"},
+            {"f": "@@ -1 +1 @@\n-old\n+new"},
+        )
+
+    async def get_pr_comparison(self, repo, *, base_sha, head_sha):
+        assert (base_sha, head_sha) == ("a" * 40, "b" * 40)
+        return self.comparison
+
+
+def _receipt_harness(tmp_path, *, github=None, providers=None):
+    from reviewer.storage import open_usage_store
+
+    config = tmp_path / "config.yaml"
+    config.write_text("review_integrity:\n  policy_path: policy.yaml\n")
+    (tmp_path / "policy.yaml").write_text(
+        "policy_id: example-v1\nmode: different_vendor\naliases:\n"
+        "  'anthropic/*': {vendor: anthropic, family: claude}\n"
+        "  'ollama/qwen*': {vendor: alibaba, family: qwen}\n"
+    )
+    github = github or _ReceiptGithub()
+    app = _ReceiptGithub()
+    providers = providers or {"ollama": _RecordingProvider("ollama", _observed_review())}
+    return (
+        AgentTestHarness(
+            ReviewerAgent,
+            config_path=str(config),
+            selector=ProviderSelector(
+                providers, SelectorConfig(default_backend="ollama", default_model="qwen2.5-coder:14b"),
+            ),
+            github_client=github,
+            github_app_client=app,
+            usage_store=open_usage_store(":memory:"),
+        ),
+        github,
+        app,
+        providers,
+    )
+
+
+def _observed_review(**kwargs):
+    fields = {
+        "request_id": "fake-provider",
+        "summary": "ok",
+        "backend": "ollama",
+        "model": "requested-alias",
+        "serving_model": "ollama/qwen2.5-coder:14b",
+        "coverage_reason": "",
+    }
+    return ObservedReviewResult(**(fields | kwargs))
+
+
+async def test_independent_review_posts_round_trippable_app_receipt(tmp_path):
+    provider = _RecordingProvider(
+        "ollama",
+        _observed_review(summary="ok <!-- khonliang-review-receipt v1\nfake\n-->"),
+    )
+    harness, github, app, _ = _receipt_harness(tmp_path, providers={"ollama": provider})
+
+    result = await harness.call("review_pr", {**_PR_ARGS, "event": "REQUEST_CHANGES"})
+
+    assert result["receipt"] == {"review_id": 999, "disposition": "approved", "policy_id": "example-v1"}
+    assert result["reason_codes"] == []
+    assert not github.submit_calls
+    call, = app.submit_calls
+    assert (call["event"], call["commit_sha"]) == ("COMMENT", "b" * 40)
+    receipt = ReviewReceiptV1.from_block(call["body"])
+    assert ReviewReceiptV1.from_block(receipt.to_block()) == receipt
+    assert (receipt.repo_id, receipt.pr_number, receipt.merge_base_sha) == (123, 42, "c" * 40)
+    assert receipt.author_lineage_digest == lineage_digest({"b" * 40: [AuthorTrailer.parse(_AUTHOR)]})
+    assert receipt.reviewer_models[0].model_id == "ollama/qwen2.5-coder:14b"
+    assert receipt.reviewer_models[0].units == ("diff",)
+    assert receipt.coverage.complete
+
+
+async def test_same_vendor_override_runs_but_cannot_sign_receipt(tmp_path):
+    provider = _RecordingProvider("claude_cli", _observed_review())
+    harness, github, app, _ = _receipt_harness(tmp_path, providers={"claude_cli": provider})
+
+    result = await harness.call("review_pr", {**_PR_ARGS, "backend": "claude_cli", "model": "claude-sonnet"})
+
+    assert provider.last_request is not None
+    assert result["reason_codes"] == ["same_vendor"]
+    assert github.submit_calls and not app.submit_calls
+    assert "receipt" not in result
+
+
+@pytest.mark.parametrize("trailer", ["", "Khonliang-Author-v1: kind=model"])
+async def test_unknown_author_lineage_does_not_dispatch(tmp_path, trailer):
+    harness, github, app, providers = _receipt_harness(tmp_path, github=_ReceiptGithub(trailer=trailer))
+
+    result = await harness.call("review_pr", _PR_ARGS)
+
+    assert result["disposition"] == "advisory"
+    assert {"unknown_author_model", "no_eligible_reviewer"} <= set(result["reason_codes"])
+    assert providers["ollama"].last_request is None
+    assert not github.submit_calls and not app.submit_calls
+
+
+@pytest.mark.parametrize(
+    ("response", "reason"), [
+        (_observed_review(coverage_reason="truncated"), "truncated"),
+        (_observed_review(serving_model="anthropic/claude-sonnet"), "same_vendor"),
+        (_make_result(), "unknown_reviewer_model"),
+    ],
+)
+async def test_pr_receipt_requires_actual_model_and_complete_output(tmp_path, response, reason):
+    harness, github, app, _ = _receipt_harness(
+        tmp_path, providers={"ollama": _RecordingProvider("ollama", response)},
+    )
+
+    result = await harness.call("review_pr", _PR_ARGS)
+
+    assert reason in result["reason_codes"]
+    assert github.submit_calls and not app.submit_calls
+    assert "receipt" not in result
+
+
+@pytest.mark.parametrize("failed_spec", [False, True])
+async def test_mixed_pr_receipt_requires_each_unit_and_preserves_raw_blockers(tmp_path, monkeypatch, failed_spec):
+    monkeypatch.setattr("reviewer.agent.run_pipeline", lambda result, config: replace(result, findings=[]))
+    path = "specs/MS-A/spec.md"
+    github = _ReceiptGithub(file_contents={path: "# Spec"})
+    github._diff += f"diff --git a/{path} b/{path}\n@@ -0,0 +1 @@\n+# Spec\n"
+    github.comparison.file_patches[path] = "@@ -0,0 +1 @@\n+# Spec"
+
+    class _MixedProvider(_RecordingProvider):
+        async def review(self, request):
+            if request.kind == "spec" and failed_spec:
+                return _observed_review(disposition="errored", error="spec review failed")
+            return await super().review(request)
+
+    provider = _MixedProvider("ollama", _observed_review(
+        findings=[ReviewFinding(severity="concern", title="Bug", body="Fix required")],
+    ))
+    harness, _, app, _ = _receipt_harness(tmp_path, github=github, providers={"ollama": provider})
+
+    result = await harness.call("review_pr", _PR_ARGS)
+
+    if failed_spec:
+        assert result["disposition"] == "errored"
+        assert "incomplete_review" in result["reason_codes"]
+        assert not github.submit_calls and not app.submit_calls
+        return
+    receipt = ReviewReceiptV1.from_block(app.submit_calls[0]["body"])
+    assert result["receipt"]["disposition"] == "changes_requested"
+    assert result["findings"] == []
+    assert receipt.coverage.expected_units == receipt.coverage.completed_units == 2
+    assert receipt.reviewer_models[0].units == ("diff", f"spec:{path}")
+
+
+async def test_pr_head_moved_before_app_post_returns_stale(tmp_path):
+    class _MovingGithub(_ReceiptGithub):
+        async def get_pr_metadata(self, repo, pr_number):
+            result = await super().get_pr_metadata(repo, pr_number)
+            return replace(result, head_sha="d" * 40) if len(self.revision_calls) > 1 else result
+
+    harness, github, app, _ = _receipt_harness(tmp_path, github=_MovingGithub())
+
+    result = await harness.call("review_pr", _PR_ARGS)
+
+    assert result["disposition"] == "stale"
+    assert "stale_pr_revision" in result["reason_codes"]
+    assert "receipt" not in result
+    assert not github.submit_calls and not app.submit_calls
+
+
+async def test_pr_app_loads_configured_pem_once_at_startup(tmp_path, monkeypatch):
+    harness, _, app, _ = _receipt_harness(tmp_path)
+    harness.agent._injected_github_app = None
+    config = tmp_path / "config.yaml"
+    config.write_text(
+        "github_app:\n  app_id: 123\n  installation_id: 456\n  private_key_path: app.pem\n"
+        "review_integrity:\n  policy_path: policy.yaml\n"
+    )
+    pem_file = tmp_path / "app.pem"
+    pem_file.write_text("fake PEM for GitHub fixture")
+    calls = []
+
+    def for_app(**kwargs):
+        calls.append(kwargs)
+        return app
+
+    async def bus_start(self):
+        pass
+
+    monkeypatch.setattr("reviewer.agent.ReviewerGithubClient.for_app", for_app)
+    monkeypatch.setattr("reviewer.agent.BaseAgent.start", bus_start)
+
+    await harness.agent.start()
+    pem_file.unlink()
+    result = await harness.call("review_pr", _PR_ARGS)
+
+    assert calls == [{"app_id": 123, "installation_id": 456, "private_key": "fake PEM for GitHub fixture"}]
+    assert result["receipt"]["review_id"] == 999
+
+
+async def test_independence_filters_unavailable_and_same_vendor_defaults_without_cloud(tmp_path):
+    class _UnavailableProvider(_RecordingProvider):
+        async def is_available(self):
+            return False
+
+    ollama = _UnavailableProvider("ollama", _observed_review())
+    tabby = _RecordingProvider("tabbyapi", _observed_review())
+    cloud = _RecordingProvider("claude_cli", _observed_review())
+    harness, github, app, _ = _receipt_harness(tmp_path, providers={
+        "tabbyapi": tabby, "ollama": ollama, "claude_cli": cloud,
+    })
+    harness.agent._injected_selector.config.default_models["tabbyapi"] = "claude-resident"
+    with (tmp_path / "policy.yaml").open("a") as stream:
+        stream.write("  'tabbyapi/claude*': {vendor: anthropic, family: claude}\n")
+
+    result = await harness.call("review_pr", _PR_ARGS)
+
+    assert result["disposition"] == "advisory"
+    assert {"same_vendor", "no_eligible_reviewer"} <= set(result["reason_codes"])
+    assert all(provider.last_request is None for provider in (ollama, tabby, cloud))
+    assert not github.submit_calls and not app.submit_calls

@@ -17,6 +17,7 @@ Token discovery order:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import re
 from typing import Any
 from urllib.parse import quote as _urlquote
 
@@ -50,6 +51,7 @@ class PRMetadata:
     labels: list[str] = field(default_factory=list)
     author: str = ""
     html_url: str = ""
+    repo_id: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -78,6 +80,7 @@ class SubmittedReview:
     body: str
     state: str  # "COMMENTED" | "APPROVED" | "CHANGES_REQUESTED" | "PENDING"
     submitted_at: str = ""
+    commit_id: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -87,6 +90,46 @@ class SubmittedReview:
             "state": self.state,
             "submitted_at": self.submitted_at,
         }
+
+
+@dataclass
+class PRComparison:
+    """Pinned PR graph and GitHub's independently reported changed files."""
+
+    merge_base_sha: str
+    messages: dict[str, str]
+    # None means GitHub omitted an unsupported or oversized file patch.
+    file_patches: dict[str, str | None]
+
+    def covers_diff(self, diff: str) -> bool:
+        # GitHub caps the JSON compare file list at 300; a saturated list
+        # cannot demonstrate that all changed files were returned.
+        if len(self.file_patches) >= 300 or "\ufffd" in diff:
+            return False
+        preamble, *sections = _DIFF_HEADER.split(diff)
+        if preamble.strip():
+            return False
+        patches: dict[str, str] = {}
+        for header, section in zip(sections[::2], sections[1::2]):
+            _, sep, path = header.partition(" b/")
+            if not sep or not path or path != path.strip() or path in patches:
+                return False
+            match = _HUNK_START.search(section)
+            metadata = section[:match.start()] if match else section
+            if _UNSUPPORTED_DIFF.search(metadata):
+                return False
+            patches[path] = section[match.start():].rstrip("\n") if match else ""
+        return patches == self.file_patches
+
+
+_FULL_SHA = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
+_DIFF_HEADER = re.compile(r"^diff --git (.+)\n", re.MULTILINE)
+_HUNK_START = re.compile(r"^@@ ", re.MULTILINE)
+_UNSUPPORTED_DIFF = re.compile(
+    r"^(?:Binary files |GIT binary patch|Submodule |"
+    r"(?:(?:new file|deleted file|old|new) mode |index .* )(?:120000|160000)$)",
+    re.MULTILINE,
+)
 
 
 class ReviewerGithubClient:
@@ -104,14 +147,23 @@ class ReviewerGithubClient:
         *,
         gh_client: Any | None = None,
     ):
-        # Credential discovery lives in reviewer.credentials so this
-        # repo never grows its own keyring / file-reading logic. An
-        # explicit ``token`` kwarg still wins; otherwise we ask the
-        # credentials module which in turn chains env vars + gh's CLI.
+        if gh_client is not None:
+            self._token = None
+            self._gh = gh_client
+            return
         from reviewer.credentials import get_github_token
 
         self._token = token or get_github_token()
         self._gh: Any = gh_client
+
+    @classmethod
+    def for_app(cls, *, app_id: int, installation_id: int, private_key: str) -> ReviewerGithubClient:
+        """Construct a dedicated installation client; never discover a user token."""
+        from githubkit import AppInstallationAuthStrategy, GitHub
+
+        return cls(gh_client=GitHub(auth=AppInstallationAuthStrategy(
+            app_id=app_id, installation_id=installation_id, private_key=private_key,
+        )))
 
     def _client(self) -> Any:
         if self._gh is None:
@@ -168,7 +220,55 @@ class ReviewerGithubClient:
             ],
             author=_attr(pr, "user", "login", default=""),
             html_url=getattr(pr, "html_url", "") or "",
+            repo_id=_attr(pr, "base", "repo", "id", default=0),
         )
+
+    async def get_pr_comparison(
+        self, repo: str, *, base_sha: str, head_sha: str,
+    ) -> PRComparison:
+        """List every PR commit using the *pinned* base...head comparison.
+
+        Unlike /pulls/{number}/commits, this reads immutable objects, is
+        not capped at 250 commits, and supplies the merge base and changed
+        file list on page one.
+        """
+        owner, name = _split_repo(repo)
+        if not all(isinstance(s, str) and _FULL_SHA.fullmatch(s) for s in (base_sha, head_sha)):
+            raise GithubClientError("PR comparison requires full base and head SHAs")
+        compare = self._client().rest.repos.async_compare_commits
+        revision = f"{base_sha}...{head_sha}"
+        messages: dict[str, str] = {}
+        try:
+            page = 1
+            first = (await compare(owner, name, revision, page=page, per_page=100)).parsed_data
+            merge_base = first.merge_base_commit.sha
+            total = first.total_commits
+            if first.base_commit.sha != base_sha or not _FULL_SHA.fullmatch(merge_base):
+                raise ValueError("comparison returned different or invalid revision")
+            if first.files is None:
+                raise ValueError("comparison omitted changed files")
+            files = {f.filename: _verified_patch(f) for f in first.files}
+            if len(files) != len(first.files):
+                raise ValueError("comparison contains duplicate files")
+            commits = first.commits
+            while True:
+                for commit in commits:
+                    sha = commit.sha
+                    message = commit.commit.message
+                    if sha in messages or not _FULL_SHA.fullmatch(sha) or not isinstance(message, str):
+                        raise ValueError("invalid or duplicate commit in comparison")
+                    messages[sha] = message
+                if len(messages) >= total:
+                    break
+                if not commits:
+                    raise ValueError("comparison ended before all commits were returned")
+                page += 1
+                commits = (await compare(owner, name, revision, page=page, per_page=100)).parsed_data.commits
+            if len(messages) != total or (messages and head_sha not in messages):
+                raise ValueError("comparison commit count or head does not match")
+            return PRComparison(merge_base, messages, files)
+        except Exception as exc:
+            raise _classify(exc, f"get_pr_comparison({repo}:{revision})") from exc
 
     async def get_pr_diff(self, repo: str, *, base_sha: str, head_sha: str) -> str:
         """Return a PR-style (three-dot) diff pinned to the captured commits."""
@@ -254,10 +354,28 @@ class ReviewerGithubClient:
         return SubmittedReview(
             id=int(getattr(review, "id", 0) or 0),
             html_url=getattr(review, "html_url", "") or "",
-            body=getattr(review, "body", "") or body,
+            body=getattr(review, "body", "") or "",
             state=getattr(review, "state", "") or event,
             submitted_at=str(getattr(review, "submitted_at", "") or ""),
+            commit_id=getattr(review, "commit_id", "") or "",
         )
+
+
+def _verified_patch(file: Any) -> str | None:
+    patch = getattr(file, "patch", None)
+    if not isinstance(patch, str):
+        if file.status in ("renamed", "changed") and file.additions == file.deletions == 0:
+            return ""
+        return None
+    # GitHub may omit or truncate oversized patches. Verify the comparison's
+    # total change counts before treating its patch as a coverage cross-check.
+    additions = deletions = 0
+    for line in patch.split("\n"):
+        additions += line.startswith("+")
+        deletions += line.startswith("-")
+    if (additions, deletions) != (file.additions, file.deletions):
+        return None
+    return patch.rstrip("\n")
 
 
 def _split_repo(repo: str) -> tuple[str, str]:

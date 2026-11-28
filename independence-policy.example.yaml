@@ -1,0 +1,13 @@
+# Share one operator-owned policy file between Reviewer and Developer.
+policy_id: example-v1
+mode: different_vendor
+aliases:
+  "anthropic/*": {vendor: anthropic, family: claude}
+  "openai*/*": {vendor: openai, family: gpt}
+  "github-copilot/gemini*": {vendor: google, family: gemini}
+  "github-copilot/claude*": {vendor: anthropic, family: claude}
+  "github-copilot/gpt*": {vendor: openai, family: gpt}
+  "ollama/qwen*": {vendor: alibaba, family: qwen}
+  "ollama/gemma*": {vendor: google, family: gemma}
+  "ollama/llama*": {vendor: meta, family: llama}
+  "ollama/deepseek*": {vendor: deepseek, family: deepseek}

@@ -450,3 +450,29 @@ async def test_review_client_run_raising_is_errored_not_propagated() -> None:
     assert result.disposition == "errored"
     assert result.error_category == "backend_error"
     assert "dispatcher unreachable" in result.error
+
+
+@pytest.mark.parametrize(
+    ("raw", "serving_model", "coverage_reason"),
+    [
+        ({}, "", "coverage_unverified"),
+        ({"model": "qwen-real", "done_reason": "length"}, "ollama/qwen-real", "truncated"),
+        (
+            {"model": "qwen-real", "done": True, "done_reason": "stop", "prompt_eval_count": 10, "eval_count": 20},
+            "ollama/qwen-real", "",
+        ),
+    ],
+)
+async def test_ollama_receipt_evidence_comes_from_raw_engine_response(raw, serving_model, coverage_reason):
+    from dataclasses import replace
+
+    completion = _success_handle(model="job-alias").result()
+    client = _FakeDispatcherClient(Handle(outcome=replace(completion, engine="ollama", raw=raw)))
+    provider = DispatcherProvider("ollama", DispatcherProviderConfig(num_ctx=32768), client=client)
+
+    review = await provider.review(_request(metadata={"_khonliang_receipt_review": True}))
+
+    assert review.model == "job-alias"
+    assert review.serving_model == serving_model
+    assert review.coverage_reason == coverage_reason
+    assert "serving_model" not in review.to_dict()

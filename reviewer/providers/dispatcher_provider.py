@@ -69,7 +69,8 @@ from reviewer.providers._prompt import (
     parse_verdicts,
     validate_verdict_coverage,
 )
-from reviewer.providers.ollama import _suggest_num_ctx
+from reviewer.providers.ollama import _NUM_CTX_DEFAULT, _suggest_num_ctx
+from reviewer.receipt_evidence import ObservedReviewResult
 
 logger = logging.getLogger(__name__)
 
@@ -288,11 +289,12 @@ class DispatcherProvider(ReviewProvider):
             else (self.config.default_model or None)
         )
 
+        options = _build_engine_options(self.name, self.config, request, prompt)
+        receipt_review = request.metadata.get("_khonliang_receipt_review") is True
+        if receipt_review and self.name == "ollama":
+            options.setdefault("num_ctx", _NUM_CTX_DEFAULT)
         run_kwargs: dict[str, Any] = {
-            "task": ChatTask(
-                messages=[{"role": "user", "content": prompt}],
-                options=_build_engine_options(self.name, self.config, request, prompt),
-            ),
+            "task": ChatTask(messages=[{"role": "user", "content": prompt}], options=options),
             "deadline_s": self.config.deadline_s,
         }
         if model_override is not None:
@@ -391,6 +393,15 @@ class DispatcherProvider(ReviewProvider):
             tokens_in=result.tokens_in,
             tokens_out=result.tokens_out,
         )
+        if (
+            receipt_review and self.name == result.engine == "ollama"
+            and isinstance(result_out, ObservedReviewResult) and isinstance(result.raw, dict)
+        ):
+            # The top-level dispatcher model echoes the job selector. Only
+            # the native engine payload can attest the actual serving model.
+            result_out.observe_ollama(
+                result.raw, prompt, options["num_ctx"], _clean_content(result.text),
+            )
         logger.debug(
             "dispatcher review done: backend=%s disposition=%s category=%s "
             "model=%s tokens_in=%s tokens_out=%s duration_ms=%s",
@@ -532,7 +543,7 @@ def _parse_result(
         estimated_api_cost_usd=0.0,
     )
 
-    return ReviewResult(
+    return ObservedReviewResult(
         request_id=request.request_id,
         summary=summary,
         findings=findings,

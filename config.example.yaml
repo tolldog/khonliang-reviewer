@@ -7,6 +7,18 @@ db_path: data/reviewer.db
 # Bus URL this agent registers with.
 bus_url: http://localhost:8787
 
+# Optional: signed-by-principal PR review receipts. Keep the PEM outside the
+# repository and readable only by the Reviewer service account.
+# github_app:
+#   app_id: 123456
+#   installation_id: 98765432
+#   private_key_path: /absolute/path/to/reviewer-app.pem
+#
+# Reviewer and Developer must use the same operator-owned policy file.
+# Relative paths are resolved against this service config, never the PR.
+# review_integrity:
+#   policy_path: independence-policy.example.yaml
+
 # Selector-layer default provider/model. Resolution order for
 # `handle_review_text` / `handle_review_diff`: caller-supplied
 # `(backend, model)` always wins; otherwise the rule table
