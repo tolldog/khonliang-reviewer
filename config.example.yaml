@@ -7,12 +7,6 @@ db_path: data/reviewer.db
 # Bus URL this agent registers with.
 bus_url: http://localhost:8787
 
-# Artifact persistence and reads: "bus" keeps legacy routing (default);
-# "store" uses typed skills on store-primary and holds durable review records.
-# Backfill existing holds before switching; see README.md.
-artifacts:
-  backend: bus
-
 # Optional: signed-by-principal PR review receipts. Keep the PEM outside the
 # repository and readable only by the Reviewer service account.
 # github_app:

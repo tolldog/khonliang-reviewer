@@ -30,7 +30,7 @@ The active path is:
 3. Developer (or any caller) invokes `reviewer.review_pr` / `review_diff` /
    `usage_summary` through the bus.
 4. Reviewer returns compact responses by default; large outputs are stored as
-   bus artifacts and returned as refs.
+   Store artifacts and returned as refs.
 
 ## Setup
 
@@ -238,15 +238,12 @@ any completed findings remain available in the result.
 
 ### Review artifact storage
 
-`artifacts.backend: bus` (default) preserves the existing artifact routing.
-With `artifacts.backend: store`, Reviewer uses the typed skills on
-`store-primary` for source artifacts, review history, and verdict-disagreement
-records. Enable this only after deploying the Store authority, importing
-the existing artifact IDs, and installing the StoreClient with atomic
-create-and-hold support ([khonliang-bus-lib#26](https://github.com/tolldog/khonliang-bus-lib/pull/26)).
-Store mode never falls back to the legacy route.
+Reviewer uses the typed `StoreClient` on `store-primary` for source
+artifacts, review history, and verdict-disagreement records. It requires
+the Store authority with existing artifact IDs imported and a
+`khonliang-bus-lib` release that supports atomic create-and-hold.
 
-Before enabling Store mode or Store sweeps, backfill holds using the complete
+Before enabling Store sweeps, backfill holds using the complete
 migration manifest of existing review and verdict-disagreement artifact IDs,
 one ID per line. Use the same `--id` as the Reviewer service:
 
@@ -301,9 +298,10 @@ at the pinned head; it is not a GitHub approval. If the App is absent, ordinary
 review posting continues with `reason_codes: ["no_receipt_issuer"]` (plus any
 other diagnostics). A changed head or base returns `stale` without posting.
 
-`review_artifact` refuses to review a truncated store artifact and returns
-`coverage: "incomplete"` and `error_category: "artifact_truncated"` without
-running or persisting a review.
+`review_artifact` refuses to review a source it cannot read and verify in
+full. It reports `coverage: "incomplete"` with a typed Store error or
+`error_category: "artifact_read_incomplete"` without running or persisting
+a review.
 
 `list_models` returns the catalog of registered backends and their
 declared models, including a cheap availability hint per backend

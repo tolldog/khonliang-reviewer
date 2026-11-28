@@ -2,57 +2,46 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import sys
-from unittest.mock import AsyncMock, call
+from unittest.mock import call
 
 import pytest
+from khonliang_bus import store_client
 
 import reviewer.agent as reviewer_agent
 from tests.test_agent_skills import (
     _RecordingProvider,
+    _artifact_page,
+    _fake_store,
     _full_verdicts,
     _make_harness,
     _make_result,
     _probe_harness,
 )
 
-store_client = pytest.importorskip("khonliang_bus.store_client")
-
 
 @pytest.fixture
-def enable_store(monkeypatch, tmp_path):
-    def enable(harness):
-        config_path = tmp_path / "reviewer.yaml"
-        config_path.write_text("artifacts:\n  backend: store\n", encoding="utf-8")
-        harness.agent.config_path = str(config_path)
+def store_for(monkeypatch):
+    def make(harness):
         harness.agent.agent_id = "reviewer-primary"
-        fake = AsyncMock(spec=store_client.StoreClient)
-        monkeypatch.setattr(store_client, "StoreClient", lambda requester: fake)
-        monkeypatch.setattr(harness.agent, "_store_request", AsyncMock(side_effect=AssertionError("legacy route")))
-        return fake
+        return _fake_store(monkeypatch, harness)
 
-    return enable
+    return make
 
 
 def _pages(artifact_id, text, split):
-    raw = text.encode("utf-8")
-    metadata = {
-        "id": artifact_id,
-        "sha256": hashlib.sha256(raw).hexdigest(),
-        "size_bytes": len(raw),
-    }
+    metadata = _artifact_page(artifact_id, text)["artifact"]
     return [
         {"artifact": metadata, "text": text[:split], "truncated": True},
         {"artifact": metadata, "text": text[split:], "truncated": False},
     ]
 
 
-async def test_store_review_reads_full_source_and_persists_with_atomic_hold(enable_store):
+async def test_store_review_reads_full_source_and_persists_with_atomic_hold(store_for):
     provider = _RecordingProvider("ollama", _make_result(backend="ollama"))
     harness = _make_harness({"ollama": provider})
-    store = enable_store(harness)
+    store = store_for(harness)
     body = "Café ☕: policy and remaining text"
     store.artifact_get.side_effect = _pages("art_existing", body, 6)
     store.artifact_create.return_value = {"id": "art_store_allocated"}
@@ -88,10 +77,10 @@ async def test_store_review_reads_full_source_and_persists_with_atomic_hold(enab
         ("changed_artifact", "artifact_read_incomplete"),
     ],
 )
-async def test_store_review_rejects_incomplete_source(enable_store, failure, error_category):
+async def test_store_review_rejects_incomplete_source(store_for, failure, error_category):
     provider = _RecordingProvider("ollama", _make_result(backend="ollama"))
     harness = _make_harness({"ollama": provider})
-    store = enable_store(harness)
+    store = store_for(harness)
     first, last = _pages("art_existing", "prefix suffix", 6)
     if failure == "outage":
         last = store_client.StoreUnavailable("lost second page")
@@ -118,9 +107,9 @@ async def test_store_review_rejects_incomplete_source(enable_store, failure, err
     store.artifact_create.assert_not_awaited()
 
 
-async def test_store_review_write_error_keeps_review_without_reference(enable_store):
+async def test_store_review_write_error_keeps_review_without_reference(store_for):
     harness = _make_harness()
-    store = enable_store(harness)
+    store = store_for(harness)
     store.artifact_create.side_effect = store_client.StoreCapacity("capacity exhausted")
 
     result = await harness.call("review_artifact", {"kind": "fr", "project": "p", "content": "body"})
@@ -131,9 +120,9 @@ async def test_store_review_write_error_keeps_review_without_reference(enable_st
     store.artifact_hold.assert_not_awaited()
 
 
-async def test_store_get_review_verifies_all_pages_before_parsing(enable_store):
+async def test_store_get_review_verifies_all_pages_before_parsing(store_for):
     harness = _make_harness()
-    store = enable_store(harness)
+    store = store_for(harness)
     payload = {"summary": "Résumé ☕", "findings": []}
     store.artifact_get.side_effect = _pages("art_legacy_review", json.dumps(payload, ensure_ascii=False), 18)
 
@@ -150,19 +139,22 @@ async def test_store_get_review_verifies_all_pages_before_parsing(enable_store):
     assert "review" not in result
 
 
-async def test_store_list_reviews_preserves_filters_and_errors(enable_store, monkeypatch):
+async def test_store_list_reviews_preserves_filters_and_errors(store_for, monkeypatch):
     harness = _make_harness()
-    store = enable_store(harness)
+    store = store_for(harness)
     monkeypatch.setattr(reviewer_agent.time, "time", lambda: 200_000)
     store.artifact_list.return_value = {
         "artifacts": [{"id": "art_legacy_review", "metadata": {"project": "p"}}],
     }
 
-    result = await harness.call("list_reviews", {"project": "p", "since_days": 1, "limit": 3})
+    result = await harness.call(
+        "list_reviews", {"project": "p", "fr_id": "fr_a", "since_days": 1, "limit": 3},
+    )
     assert result["count"] == 1
     assert result["reviews"][0]["review_artifact_id"] == "art_legacy_review"
     store.artifact_list.assert_awaited_once_with(
-        kind="reviewer_artifact_review", limit=3, metadata={"project": "p"}, since=113_600,
+        kind="reviewer_artifact_review", limit=3, metadata={"project": "p", "fr_id": "fr_a"},
+        since=113_600,
     )
     store.artifact_holds.assert_not_awaited()
 
@@ -173,9 +165,9 @@ async def test_store_list_reviews_preserves_filters_and_errors(enable_store, mon
 
 
 @pytest.mark.parametrize("create_fails", [False, True])
-async def test_store_verdict_probe_is_advisory_and_uses_atomic_hold(enable_store, create_fails):
+async def test_store_verdict_probe_is_advisory_and_uses_atomic_hold(store_for, create_fails):
     harness, _, _ = _probe_harness(_full_verdicts(lambda _: True), _full_verdicts(lambda _: False))
-    store = enable_store(harness)
+    store = store_for(harness)
     if create_fails:
         store.artifact_create.side_effect = store_client.StoreConflict("hold conflict")
     else:
@@ -198,9 +190,9 @@ async def test_store_verdict_probe_is_advisory_and_uses_atomic_hold(enable_store
     store.artifact_hold.assert_not_awaited()
 
 
-def test_store_operator_backfill_reports_each_failure_and_continues(enable_store, monkeypatch, tmp_path, capsys):
+def test_store_operator_backfill_reports_each_failure_and_continues(store_for, monkeypatch, tmp_path, capsys):
     harness = _make_harness()
-    store = enable_store(harness)
+    store = store_for(harness)
     target = tmp_path / "artifact-ids.txt"
     target.write_text("art_review\nart_missing\nart_other\nart_disagreement\nart_review\n", encoding="utf-8")
     store.artifact_metadata.side_effect = [
