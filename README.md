@@ -236,6 +236,37 @@ captured head. `artifact_reviews` lists per-spec outcomes and backend/model
 when known. A failed spec makes the overall review errored and prevents posting;
 any completed findings remain available in the result.
 
+### Review artifact storage
+
+`artifacts.backend: bus` (default) preserves the existing artifact routing.
+With `artifacts.backend: store`, Reviewer uses the typed skills on
+`store-primary` for source artifacts, review history, and verdict-disagreement
+records. Enable this only after deploying the Store authority, importing
+the existing artifact IDs, and installing the StoreClient with atomic
+create-and-hold support ([khonliang-bus-lib#26](https://github.com/tolldog/khonliang-bus-lib/pull/26)).
+Store mode never falls back to the legacy route.
+
+Before enabling Store mode or Store sweeps, backfill holds using the complete
+migration manifest of existing review and verdict-disagreement artifact IDs,
+one ID per line. Use the same `--id` as the Reviewer service:
+
+```sh
+.venv/bin/python -m reviewer.agent backfill-review-holds --id reviewer-primary \
+  --bus http://localhost:8787 --artifact-ids-file reviewer-artifact-ids.txt
+```
+
+The command is idempotent. It reports successes and per-ID errors as JSON
+and exits nonzero if any hold could not be registered. Resolve any failures
+before proceeding. New records are created with their retention hold in
+the same write; a hold failure never publishes a new `review_artifact_id`.
+
+Reviewer verifies every page against the stored artifact's UTF-8 size and
+digest. Incomplete source reads return `coverage: incomplete` without
+running a review. Store errors retain their type under `error_category`
+(for example, `store_unavailable` or `store_capacity`). History or verdict
+probe write errors leave the review usable but appear under
+`persistence_error` or `verdict_probe_error`, respectively.
+
 ### Independent PR review receipts
 
 Configure `github_app.app_id`, `github_app.installation_id`, and

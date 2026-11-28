@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import difflib
+import hashlib
 import json
 import logging
 import re
@@ -52,6 +53,9 @@ from khonliang_reviewer import (
     severity_rank,
 )
 from khonliang_reviewer.review_integrity import IndependencePolicy, load_policy
+
+if typing.TYPE_CHECKING:
+    from khonliang_bus.store_client import ArtifactHoldSpec, ArtifactMetadata, StoreClient, StoreError
 
 from reviewer.distill import run_pipeline
 from reviewer.rules.distill import Audience, BodyMode, DedupStrategy
@@ -388,10 +392,7 @@ def _resolve_artifact_content(args: dict[str, Any]) -> tuple[str | None, dict | 
     return text, None
 
 
-#: Upper bound on the body window pulled for ``artifact_id`` ingestion. Specs
-#: top out ~25K chars (per fr_reviewer_19c871ab); 200K leaves generous room.
-#: The store's ``artifact_get`` is windowed; reject a truncated prefix rather
-#: than reporting findings as if the omitted text had been reviewed.
+#: Legacy bus-mode window. Store mode assembles and verifies every page.
 _ARTIFACT_GET_MAX_CHARS = 200_000
 
 #: Store artifact ``kind`` under which review_artifact results are persisted
@@ -404,6 +405,18 @@ _REVIEW_ARTIFACT_KIND = "reviewer_artifact_review"
 #: only in this FR — the prompt-rule tuning loop that consumes these is a
 #: follow-up FR.
 _VERDICT_DISAGREEMENT_KIND = "reviewer_verdict_disagreement"
+
+_STORE_READ_PAGE_CHARS = 20_000
+_REVIEW_HOLD_PURPOSE = "review-history"
+_DISAGREEMENT_HOLD_PURPOSE = "verdict-disagreement"
+
+
+class _ArtifactReadIncomplete(Exception):
+    """Store's pages could not be verified as the complete artifact."""
+
+
+def _store_error(operation: str, exc: StoreError) -> dict[str, str]:
+    return {"error": f"{operation}: {exc}", "error_category": f"store_{exc.code}"}
 
 
 def _parse_created_at(created_at: Any) -> float | None:
@@ -1520,6 +1533,20 @@ class ReviewerAgent(BaseAgent):
         self._cached_github: ReviewerGithubClient | None = None
         self._injected_github_app = github_app_client
 
+    @cached_property
+    def _artifact_store(self) -> StoreClient | None:
+        artifacts = self._load_config().get("artifacts", {})
+        if not isinstance(artifacts, dict):
+            raise ValueError("artifacts must be a mapping")
+        backend = artifacts.get("backend", "bus")
+        if backend == "store":
+            from khonliang_bus.store_client import StoreClient
+
+            return StoreClient(self)
+        if backend != "bus":
+            raise ValueError("artifacts.backend must be 'bus' or 'store'")
+        return None
+
     async def start(self) -> None:
         """Eager-init the usage store so the SQLite file lands on launch.
 
@@ -1529,6 +1556,7 @@ class ReviewerAgent(BaseAgent):
         The separate GitHub App client loads its PEM eagerly; the regular
         GitHub client and provider selector stay lazy.
         """
+        _ = self._artifact_store
         # _ensure_usage_store is idempotent; tests that inject an
         # in-memory store skip the filesystem touch entirely.
         try:
@@ -2490,15 +2518,14 @@ class ReviewerAgent(BaseAgent):
         await self._record_usage(result)
 
         # Cross-model disagreement capture (fr_khonliang-reviewer_a585ea3d
-        # PR C). Storage only: the probe pass runs AFTER the primary result
-        # is fully shaped (pipeline + usage recorded) and writes a
-        # disagreement artifact to the store — it never modifies the
-        # returned result. The outer try/except is the hard fail-open
-        # guarantee: no probe failure mode (provider error, comparison bug,
-        # store write) may sink an otherwise-successful review.
+        # PR C). The probe runs after the primary result is fully shaped.
+        # It is advisory: Store-mode persistence failures are reported
+        # separately, without failing or modifying the primary verdicts.
         if verdict_probe_active:
             try:
-                await self._run_verdict_probe(result, request, verdict_probe_arg)
+                probe_error = await self._run_verdict_probe(result, request, verdict_probe_arg)
+                if probe_error is not None:
+                    return {**result.to_dict(), "verdict_probe_error": probe_error}
             except Exception as exc:
                 logger.warning(
                     "reviewer.verdict_probe: probe pass failed (%s); "
@@ -2871,7 +2898,7 @@ class ReviewerAgent(BaseAgent):
         primary: ReviewResult,
         request: ReviewRequest,
         probe_spec: str,
-    ) -> None:
+    ) -> dict[str, str] | None:
         """Run a second (probe) pass and persist per-question disagreements.
 
         Cross-model disagreement capture from
@@ -2885,15 +2912,12 @@ class ReviewerAgent(BaseAgent):
 
         Contract:
 
-        - **Storage only.** ``primary`` is read, never modified; the caller
-          returns it unchanged regardless of what happens here.
-        - **Fail-open everywhere.** Probe provider error (including a PR B
-          coverage-validation ``malformed_envelope``), an INCOMPLETE
-          verdict set on either side, and store-write failure each log a
-          warning and skip capture — no store write happens on a failed or
-          partial probe (an error carries no verdicts to compare, and a
-          partial record would poison the tuning corpus with
-          non-comparisons). Completeness is checked explicitly via
+        - **Advisory.** ``primary`` is read, never modified. Store-mode
+          persistence failures return a typed probe diagnostic;
+          legacy bus-mode write failures only log a warning.
+        - Probe provider errors and INCOMPLETE verdict sets on either side log
+          a warning and skip capture — an incomplete set cannot be compared
+          reliably. Completeness is checked explicitly via
           :func:`validate_verdict_coverage` on BOTH sides — the enforcing
           providers already error on incomplete coverage, but a
           non-enforcing / future provider could return a subset without
@@ -3060,27 +3084,34 @@ class ReviewerAgent(BaseAgent):
         # filterable fields (``review_kind`` plus identity keys) so the
         # tuning loop can query e.g. "all disagreement records for
         # local_model=X" via ``artifact_list`` metadata filters.
+        create_args = {
+            "kind": _VERDICT_DISAGREEMENT_KIND,
+            "title": f"verdict-disagreement:{primary.request_id}"[:200],
+            "content": json.dumps(payload, indent=2, sort_keys=True),
+            "content_type": "application/json",
+            "producer": self.agent_id,
+            "metadata": {
+                "review_kind": request.kind,
+                "request_id": primary.request_id,
+                "local_backend": primary.backend,
+                "local_model": primary.model,
+                "probe_backend": probe_result.backend,
+                "probe_model": probe_result.model,
+            },
+        }
+        store = self._artifact_store
+        if store is not None:
+            from khonliang_bus.store_client import StoreError
+
+            try:
+                await store.artifact_create(
+                    **create_args, hold=self._artifact_hold(_DISAGREEMENT_HOLD_PURPOSE),
+                )
+            except StoreError as exc:
+                return _store_error("persisting verdict disagreement", exc)
+            return
         try:
-            resp = await self._store_request(
-                "artifact_create",
-                {
-                    "kind": _VERDICT_DISAGREEMENT_KIND,
-                    "title": (
-                        f"verdict-disagreement:{primary.request_id}"[:200]
-                    ),
-                    "content": json.dumps(payload, indent=2, sort_keys=True),
-                    "content_type": "application/json",
-                    "producer": getattr(self, "agent_id", "reviewer"),
-                    "metadata": {
-                        "review_kind": request.kind,
-                        "request_id": primary.request_id,
-                        "local_backend": primary.backend,
-                        "local_model": primary.model,
-                        "probe_backend": probe_result.backend,
-                        "probe_model": probe_result.model,
-                    },
-                },
-            )
+            resp = await self._store_request("artifact_create", create_args)
         except Exception as exc:  # bus unreachable / transport error
             logger.warning(
                 "reviewer.verdict_probe: disagreement persistence skipped "
@@ -3572,10 +3603,101 @@ class ReviewerAgent(BaseAgent):
         )
         return _unwrap(resp)
 
+    def _artifact_hold(self, purpose: str) -> ArtifactHoldSpec:
+        return {"holder": f"{self.agent_id}:{purpose}", "reason": purpose}
+
+    async def _backfill_artifact_holds(
+        self, store: StoreClient, artifact_ids: typing.Iterable[str],
+    ) -> dict[str, Any]:
+        """Hold IDs from the operator's complete migration manifest."""
+        from khonliang_bus.store_client import StoreError, StoreInvalid
+
+        held = 0
+        failures: list[dict[str, str]] = []
+        for artifact_id in dict.fromkeys(artifact_ids):
+            try:
+                kind = (await store.artifact_metadata(artifact_id)).get("kind")
+                if kind == _REVIEW_ARTIFACT_KIND:
+                    purpose = _REVIEW_HOLD_PURPOSE
+                elif kind == _VERDICT_DISAGREEMENT_KIND:
+                    purpose = _DISAGREEMENT_HOLD_PURPOSE
+                else:
+                    raise StoreInvalid(f"not a reviewer history artifact (kind {kind!r})")
+                await store.artifact_hold(artifact_id, **self._artifact_hold(purpose))
+                held += 1
+            except StoreError as exc:
+                failures.append({"artifact_id": artifact_id, **_store_error("backfill hold", exc)})
+        return {"held": held, "failures": failures}
+
+    async def _read_store_artifact(
+        self, store: StoreClient, artifact_id: str,
+    ) -> tuple[str, ArtifactMetadata]:
+        """Assemble character windows and verify the original UTF-8 bytes."""
+        parts: list[str] = []
+        offset = byte_count = 0
+        digest = hashlib.sha256()
+        metadata: ArtifactMetadata | None = None
+        while True:
+            page = await store.artifact_get(
+                artifact_id, offset=offset, max_chars=_STORE_READ_PAGE_CHARS,
+            )
+            meta, text, truncated = page["artifact"], page["text"], page["truncated"]
+            if (
+                not isinstance(meta, dict) or meta.get("id") != artifact_id
+                or not isinstance(text, str) or len(text) > _STORE_READ_PAGE_CHARS
+                or not isinstance(truncated, bool)
+                or type(meta.get("size_bytes")) is not int
+                or not isinstance(meta.get("sha256"), str)
+            ):
+                raise _ArtifactReadIncomplete("invalid Store page")
+            if metadata is None:
+                metadata = meta
+            elif (meta["size_bytes"], meta["sha256"]) != (
+                metadata["size_bytes"], metadata["sha256"],
+            ):
+                raise _ArtifactReadIncomplete("artifact changed during the read")
+
+            try:
+                chunk = text.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise _ArtifactReadIncomplete("Store page is not valid UTF-8 text") from exc
+            byte_count += len(chunk)
+            if byte_count > metadata["size_bytes"] or (
+                truncated and (not text or byte_count == metadata["size_bytes"])
+            ):
+                raise _ArtifactReadIncomplete("invalid Store window length or continuation")
+            digest.update(chunk)
+            parts.append(text)
+            if not truncated:
+                if byte_count != metadata["size_bytes"] or digest.hexdigest() != metadata["sha256"]:
+                    raise _ArtifactReadIncomplete("body does not match Store size and digest")
+                return "".join(parts), metadata
+            offset += len(text)
+
     async def _fetch_artifact_body(
         self, artifact_id: str
     ) -> tuple[str | None, dict | None]:
-        """Fetch a bus artifact's text body for ``artifact_id`` ingestion."""
+        """Fetch the source for ``artifact_id`` ingestion."""
+        store = self._artifact_store
+        if store is not None:
+            from khonliang_bus.store_client import StoreError
+
+            try:
+                text, _ = await self._read_store_artifact(store, artifact_id)
+            except (StoreError, _ArtifactReadIncomplete) as exc:
+                error = (
+                    _store_error(f"fetching artifact {artifact_id!r}", exc)
+                    if isinstance(exc, StoreError)
+                    else {"error": str(exc), "error_category": "artifact_read_incomplete"}
+                )
+                return None, {
+                    **error, "artifact_id": artifact_id,
+                    "coverage": "incomplete", "disposition": "errored",
+                }
+            if not text.strip():
+                return None, {"error": f"artifact {artifact_id!r} has no text body"}
+            return text, None
+
         try:
             resp = await self._store_request(
                 "artifact_get",
@@ -3609,37 +3731,42 @@ class ReviewerAgent(BaseAgent):
         kind: str,
         project: str,
         provenance: dict[str, str],
-    ) -> str | None:
-        """Best-effort: persist a ReviewResult dict as a store artifact.
-
-        Returns the new review-artifact id, or ``None`` when the store is
-        unreachable / errors. Persistence is secondary to the review itself —
-        a store failure must never fail the review, so every failure path
-        logs and returns ``None`` (review history is append-only; no dedupe).
-        """
-        anchor = next(iter(provenance.values()), project)
-        title = f"review:{kind}:{anchor}"[:200]
+    ) -> dict[str, Any]:
+        """Return the held review ID or a persistence diagnostic in Store mode."""
+        store = self._artifact_store
         try:
-            resp = await self._store_request(
-                "artifact_create",
-                {
-                    "kind": _REVIEW_ARTIFACT_KIND,
-                    "title": title,
-                    "content": json.dumps(result, indent=2, sort_keys=True),
-                    "content_type": "application/json",
-                    "producer": getattr(self, "agent_id", "reviewer"),
-                    "metadata": {"review_kind": kind, "project": project, **provenance},
-                },
-            )
+            anchor = next(iter(provenance.values()), project)
+            create_args = {
+                "kind": _REVIEW_ARTIFACT_KIND,
+                "title": f"review:{kind}:{anchor}"[:200],
+                "content": json.dumps(result, indent=2, sort_keys=True),
+                "content_type": "application/json",
+                "producer": self.agent_id,
+                "metadata": {"review_kind": kind, "project": project, **provenance},
+            }
+            if store is not None:
+                from khonliang_bus.store_client import StoreError
+
+                try:
+                    created = await store.artifact_create(
+                        **create_args, hold=self._artifact_hold(_REVIEW_HOLD_PURPOSE),
+                    )
+                except StoreError as exc:
+                    return {"persistence_error": _store_error("persisting review history", exc)}
+                return {"review_artifact_id": created["id"]}
+            resp = await self._store_request("artifact_create", create_args)
         except Exception as exc:  # bus unreachable / transport error
+            if store is not None:
+                raise
             logger.warning(
                 "review_artifact persistence skipped (store unreachable): %s", exc
             )
-            return None
+            return {}
         if not isinstance(resp, dict) or "error" in resp:
             logger.warning("review_artifact persistence failed: %s", resp)
-            return None
-        return resp.get("id") or (resp.get("artifact") or {}).get("id")
+            return {}
+        artifact_id = resp.get("id") or (resp.get("artifact") or {}).get("id")
+        return {"review_artifact_id": artifact_id} if artifact_id else {}
 
     async def _cross_reference_frs(
         self, related_fr_ids: list[str]
@@ -3894,11 +4021,9 @@ class ReviewerAgent(BaseAgent):
         if args.get("persist", True) is True and (
             isinstance(result, dict) and not result.get("error")
         ):
-            review_artifact_id = await self._persist_review(
+            result.update(await self._persist_review(
                 result, kind=kind, project=project, provenance=provenance
-            )
-            if review_artifact_id:
-                result["review_artifact_id"] = review_artifact_id
+            ))
         return result
 
     @handler("list_reviews")
@@ -3937,16 +4062,25 @@ class ReviewerAgent(BaseAgent):
             store_args["metadata"] = metadata
         if since_epoch is not None:
             store_args["since"] = since_epoch
-        try:
-            resp = await self._store_request("artifact_list", store_args)
-        except Exception as exc:  # bus unreachable / transport error
-            return {
-                "error": f"list_reviews: store unreachable: {exc}",
-                "error_category": "store_unreachable",
-            }
-        if not isinstance(resp, dict) or "error" in resp:
-            detail = resp.get("error") if isinstance(resp, dict) else "bad store response"
-            return {"error": f"list_reviews: store error: {detail}"}
+        store = self._artifact_store
+        if store is not None:
+            from khonliang_bus.store_client import StoreError
+
+            try:
+                resp = await store.artifact_list(**store_args)
+            except StoreError as exc:
+                return _store_error("list_reviews", exc)
+        else:
+            try:
+                resp = await self._store_request("artifact_list", store_args)
+            except Exception as exc:  # bus unreachable / transport error
+                return {
+                    "error": f"list_reviews: store unreachable: {exc}",
+                    "error_category": "store_unreachable",
+                }
+            if not isinstance(resp, dict) or "error" in resp:
+                detail = resp.get("error") if isinstance(resp, dict) else "bad store response"
+                return {"error": f"list_reviews: store error: {detail}"}
 
         reviews: list[dict[str, Any]] = []
         for item in resp.get("artifacts") or []:
@@ -3980,23 +4114,42 @@ class ReviewerAgent(BaseAgent):
         review_artifact_id = str(args.get("review_artifact_id") or "").strip()
         if not review_artifact_id:
             return {"error": "review_artifact_id is required"}
-        try:
-            resp = await self._store_request(
-                "artifact_get",
-                {
-                    "id": review_artifact_id,
-                    "offset": 0,
-                    "max_chars": _ARTIFACT_GET_MAX_CHARS,
-                },
-            )
-        except Exception as exc:  # bus unreachable / transport error
-            return {
-                "error": f"get_review: store unreachable: {exc}",
-                "error_category": "store_unreachable",
-            }
-        if not isinstance(resp, dict) or "error" in resp:
-            detail = resp.get("error") if isinstance(resp, dict) else "bad store response"
-            return {"error": f"get_review {review_artifact_id!r}: {detail}"}
+        store = self._artifact_store
+        if store is not None:
+            from khonliang_bus.store_client import StoreError
+
+            try:
+                body, artifact = await self._read_store_artifact(store, review_artifact_id)
+            except StoreError as exc:
+                return {
+                    **_store_error(f"get_review {review_artifact_id!r}", exc),
+                    "coverage": "incomplete",
+                }
+            except _ArtifactReadIncomplete as exc:
+                return {
+                    "error": f"get_review {review_artifact_id!r}: {exc}",
+                    "error_category": "artifact_read_incomplete",
+                    "coverage": "incomplete",
+                }
+            resp = {"text": body, "artifact": artifact, "truncated": False}
+        else:
+            try:
+                resp = await self._store_request(
+                    "artifact_get",
+                    {
+                        "id": review_artifact_id,
+                        "offset": 0,
+                        "max_chars": _ARTIFACT_GET_MAX_CHARS,
+                    },
+                )
+            except Exception as exc:  # bus unreachable / transport error
+                return {
+                    "error": f"get_review: store unreachable: {exc}",
+                    "error_category": "store_unreachable",
+                }
+            if not isinstance(resp, dict) or "error" in resp:
+                detail = resp.get("error") if isinstance(resp, dict) else "bad store response"
+                return {"error": f"get_review {review_artifact_id!r}: {detail}"}
         text = resp.get("text")
         review: Any = None
         if isinstance(text, str) and text.strip():
@@ -4755,13 +4908,24 @@ def main() -> None:
     parser.add_argument(
         "command",
         nargs="?",
-        choices=["install", "uninstall"],
-        help="install or uninstall from the bus",
+        choices=["install", "uninstall", "backfill-review-holds"],
+        help="install, uninstall, or register Store holds from an operator manifest",
     )
     parser.add_argument("--id", default="reviewer-primary")
     parser.add_argument("--bus", default="http://localhost:8787")
     parser.add_argument("--config", default="config.yaml")
+    parser.add_argument(
+        "--artifact-ids-file", type=Path,
+        help="manifest with one review/disagreement artifact ID per line (backfill-review-holds only)",
+    )
     args = parser.parse_args()
+    if (args.command == "backfill-review-holds") != (args.artifact_ids_file is not None):
+        parser.error("backfill-review-holds requires --artifact-ids-file, only valid for that command")
+    if args.artifact_ids_file is not None:
+        try:
+            artifact_ids = args.artifact_ids_file.read_text(encoding="utf-8").split()
+        except (OSError, UnicodeError) as exc:
+            parser.error(f"cannot read artifact IDs: {exc}")
 
     logging.basicConfig(
         level=logging.INFO,
@@ -4785,6 +4949,18 @@ def main() -> None:
         bus_url=args.bus,
         config_path=args.config,
     )
+    if args.command == "backfill-review-holds":
+        from khonliang_bus.store_client import StoreClient
+
+        async def backfill() -> dict[str, Any]:
+            async with agent._http:
+                return await agent._backfill_artifact_holds(StoreClient(agent), artifact_ids)
+
+        report = asyncio.run(backfill())
+        print(json.dumps(report))
+        if report["failures"]:
+            raise SystemExit(1)
+        return
     asyncio.run(agent.start())
 
 
