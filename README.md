@@ -230,6 +230,16 @@ The `model` argument is honored on all five backends:
 aggregation) are also registered alongside `review_text` / `review_diff`
 as part of the current bus-skill surface.
 
+`review_pr` reviews the captured base/head comparison and fetches full specs
+at that head. It rechecks both commits immediately before posting at the
+captured head. `artifact_reviews` lists per-spec outcomes and backend/model
+when known. A failed spec makes the overall review errored and prevents posting;
+any completed findings remain available in the result.
+
+`review_artifact` refuses to review a truncated store artifact and returns
+`coverage: "incomplete"` and `error_category: "artifact_truncated"` without
+running or persisting a review.
+
 `list_models` returns the catalog of registered backends and their
 declared models, including a cheap availability hint per backend
 (binary on PATH, auth file present, env var set — no network probe,

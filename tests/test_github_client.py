@@ -186,6 +186,25 @@ async def test_client_classifies_fetch_failures():
         await client.get_pr_metadata("tolldog/example", 999)
 
 
+async def test_client_fetches_diff_for_captured_commit_pair():
+    calls = []
+
+    class _FakeGH:
+        async def arequest(self, method, path, *, headers):
+            calls.append((method, path, headers))
+            return _FakeResponse(content=b"diff --git a/f b/f\n")
+
+    client = ReviewerGithubClient(gh_client=_FakeGH())
+    diff = await client.get_pr_diff("tolldog/example", base_sha="abc123", head_sha="def456")
+
+    assert diff == "diff --git a/f b/f\n"
+    assert calls == [(
+        "GET",
+        "/repos/tolldog/example/compare/abc123...def456",
+        {"Accept": "application/vnd.github.diff"},
+    )]
+
+
 async def test_submit_review_forwards_payload():
     class _FakeReview:
         id = 123

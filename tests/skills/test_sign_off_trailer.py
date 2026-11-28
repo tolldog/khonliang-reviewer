@@ -9,7 +9,7 @@ Verdict mapping (per ``specs/MS-D/spec.md``):
 - ``approved``: zero findings.
 - ``approved-with-findings``: ≥1 nit/comment, zero concerns.
 - ``concerns-raised``: ≥1 concern (or unknown-severity).
-- ``escalated-approved``: result.error_category == "claude_cli_escalation".
+- Failed or non-completed reviews do not get a sign-off trailer.
 
 Trailer format integration: parses cleanly under ``git
 interpret-trailers`` (test asserts the line passes the standard
@@ -19,6 +19,8 @@ trailer regex used by git).
 from __future__ import annotations
 
 import re
+
+import pytest
 
 from khonliang_reviewer import ReviewFinding, ReviewResult, UsageEvent
 
@@ -174,18 +176,12 @@ def test_actionable_and_discounted_concern_blocks_on_the_actionable():
     assert compute_verdict(r) == "concerns-raised"
 
 
-def test_escalation_takes_precedence_over_findings():
-    """A claude_cli escalation result is recorded as
-    ``escalated-approved`` regardless of finding counts. The cross-
-    vendor escalation is itself the sign-off signal; downgrading to
-    'concerns-raised' just because Claude returned findings would
-    lose the escalation provenance.
-    """
+def test_escalation_marker_does_not_override_blocking_findings():
     r = _result(
-        findings=[_f("concern", "race")],
+        findings=[_f("concern", "race", suggestion="guard with a lock")],
         error_category="claude_cli_escalation",
     )
-    assert compute_verdict(r) == "escalated-approved"
+    assert compute_verdict(r) == "concerns-raised"
 
 
 def test_unknown_severity_treated_as_concern():
@@ -270,15 +266,11 @@ def test_concerns_raised_trailer_uses_first_concern_anchor():
     assert "1 concern" in out["trailer_line"]
 
 
-def test_escalated_approved_trailer_omits_reason():
-    r = _result(
-        findings=[_f("concern", "race")],
-        error_category="claude_cli_escalation",
-    )
+def test_completed_escalation_uses_ordinary_approval():
+    r = _result(error_category="claude_cli_escalation")
     out = build_trailer(r)
-    assert out["verdict"] == "escalated-approved"
-    # Spec: no reason segment for approved / escalated-approved.
-    assert ": " not in out["trailer_line"].split(" escalated-approved")[1]
+    assert out["verdict"] == "approved"
+    assert out["trailer_line"].endswith(" approved")
 
 
 def test_caller_supplied_reason_overrides_auto():
@@ -520,16 +512,22 @@ def test_ollama_subprocess_timeout_category_mismatch_raises():
         build_trailer(r)
 
 
-def test_escalated_approved_not_blocked_by_disposition_check():
-    """A claude_cli escalation result is NOT disposition='errored'
-    (it's a successful cross-vendor escalation that happens to set
-    error_category for routing); the disposition check must run
-    AFTER the escalation check so successful escalations still
-    map to 'escalated-approved'.
-    """
-    r = _result(error_category="claude_cli_escalation")
-    out = build_trailer(r)
-    assert out["verdict"] == "escalated-approved"
+@pytest.mark.parametrize(
+    ("disposition", "error"),
+    [("errored", "review did not run"), ("dry_run", ""), ("posted", "provider failed")],
+)
+def test_escalation_marker_never_signs_off_on_a_failed_or_non_completed_result(
+    disposition, error
+):
+    result = ReviewResult(
+        request_id="req-test",
+        summary="",
+        disposition=disposition,
+        error=error,
+        error_category="claude_cli_escalation",
+    )
+    with pytest.raises(ValueError, match="cannot format sign-off trailer"):
+        build_trailer(result)
 
 
 def test_newline_in_finding_title_sanitized():

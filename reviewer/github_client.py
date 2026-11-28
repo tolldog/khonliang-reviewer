@@ -170,29 +170,23 @@ class ReviewerGithubClient:
             html_url=getattr(pr, "html_url", "") or "",
         )
 
-    async def get_pr_diff(self, repo: str, pr_number: int) -> str:
-        """Return the unified diff for the PR.
-
-        Uses the GitHub media-type trick: same pulls endpoint, different
-        ``Accept`` header, bytes response is raw diff text.
-        """
+    async def get_pr_diff(self, repo: str, *, base_sha: str, head_sha: str) -> str:
+        """Return a PR-style (three-dot) diff pinned to the captured commits."""
         owner, name = _split_repo(repo)
+        comparison = f"{_urlquote(base_sha, safe='')}...{_urlquote(head_sha, safe='')}"
+        context = f"get_pr_diff({repo}:{comparison})"
         try:
             resp = await self._client().arequest(
                 "GET",
-                f"/repos/{owner}/{name}/pulls/{int(pr_number)}",
-                headers={"Accept": "application/vnd.github.v3.diff"},
+                f"/repos/{owner}/{name}/compare/{comparison}",
+                headers={"Accept": "application/vnd.github.diff"},
             )
         except Exception as exc:
-            raise _classify(exc, f"get_pr_diff({repo}#{pr_number})") from exc
+            raise _classify(exc, context) from exc
 
-        # Response body is the raw diff; most githubkit responses expose
-        # either .content (bytes) or .text.
         body = _response_text(resp)
         if body is None:
-            raise GithubClientError(
-                f"get_pr_diff({repo}#{pr_number}): no diff content in response"
-            )
+            raise GithubClientError(f"{context}: no diff content in response")
         return body
 
     async def get_file_content(self, repo: str, path: str, ref: str) -> str:

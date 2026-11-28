@@ -1701,7 +1701,10 @@ async def test_review_artifact_path_missing_repo_context_errors():
     assert "repo_root" in res["error"] and "base_sha" in res["error"]
 
 
-def _fake_store(monkeypatch, harness, *, get_text=None, create_id="art_review_1", error_op=None):
+def _fake_store(
+    monkeypatch, harness, *, get_text=None, create_id="art_review_1", error_op=None,
+    truncated=False,
+):
     """Stub harness.agent.request to fake the store agent; record calls."""
     calls: list[tuple[str, dict]] = []
 
@@ -1712,7 +1715,11 @@ def _fake_store(monkeypatch, harness, *, get_text=None, create_id="art_review_1"
         if operation == "artifact_create":
             return {"result": {"id": create_id}}
         if operation == "artifact_get":
-            return {"result": {"artifact": {"id": args["id"]}, "text": get_text or ""}}
+            return {"result": {
+                "artifact": {"id": args["id"]},
+                "text": get_text or "",
+                "truncated": truncated,
+            }}
         return {"result": {"error": f"unexpected op {operation}"}}
 
     monkeypatch.setattr(harness.agent, "request", fake_request)
@@ -1816,6 +1823,26 @@ async def test_review_artifact_id_ingestion_fetches_body(monkeypatch):
     assert ("artifact_get", {"id": "art_draft_1", "offset": 0, "max_chars": 200_000}) in [
         (op, a) for op, a in calls
     ]
+
+
+async def test_review_artifact_id_truncated_has_incomplete_coverage(monkeypatch):
+    provider = _RecordingProvider("ollama", _make_result(backend="ollama"))
+    harness = _make_harness({"ollama": provider})
+    calls = _fake_store(monkeypatch, harness, get_text="A plausible prefix", truncated=True)
+
+    result = await harness.call(
+        "review_artifact",
+        {"kind": "fr", "project": "p", "artifact_id": "art_long"},
+    )
+
+    assert result["artifact_id"] == "art_long"
+    assert result["coverage"] == "incomplete"
+    assert result["disposition"] == "errored"
+    assert result["error_category"] == "artifact_truncated"
+    assert result["error"]
+    assert "review_artifact_id" not in result
+    assert provider.last_request is None
+    assert [op for op, _ in calls] == ["artifact_get"]
 
 
 async def test_review_artifact_id_not_found_errors(monkeypatch):

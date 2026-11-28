@@ -17,15 +17,12 @@ Where:
   future cross-vendor reviewer roles).
 - ``backend`` and ``model`` come from the ``ReviewResult`` (they
   carry the canonical names the provider used).
-- ``verdict`` is computed from finding severity counts and the
-  result's error_category — see :func:`compute_verdict`.
+- ``verdict`` is computed from completion status and finding severity
+  counts — see :func:`compute_verdict`.
 - ``reason`` is required for ``approved-with-findings`` and
-  ``concerns-raised``; omitted for ``approved`` and
-  ``escalated-approved`` (those verdicts produce a clean two-
-  segment trailer). Caller-supplied reasons are honored on every
-  verdict — the auto-reason logic only fires when the caller
-  doesn't supply one. Reason is capped at ~80 chars so ``git log
-  --oneline`` stays readable.
+  ``concerns-raised``; omitted by default for ``approved``. Caller-supplied
+  reasons are honored on every verdict. Reason is capped at ~80 chars so
+  ``git log --oneline`` stays readable.
 
 - ``approved-with-findings`` reasons follow the spec's locked
   ``<histogram> filtered`` shape — e.g. ``2 nits filtered``,
@@ -36,7 +33,7 @@ Where:
   severity_filter dropped) is telemetry, not trailer copy — the
   trailer talks about what survived, not what was dropped.
 
-Errored review results (``disposition == "errored"``) raise
+Failed or non-completed review results raise
 :class:`ValueError` from :func:`compute_verdict` /
 :func:`build_trailer` rather than producing a trailer — committing
 an ``Agent-Reviewed-by`` line for a review that didn't actually
@@ -47,10 +44,7 @@ exception is a *timeout* (``error_category`` in
 verdict with an **empty** trailer line plus a ``note`` — a timed-out
 hot-tier pass degrades to a non-blocking "skip with a note" so the
 pre-push gate proceeds to the cross-vendor reviewer instead of either
-blocking the commit or faking a sign-off. The ``claude_cli_escalation``
-case is NOT an errored disposition (it's a successful cross-vendor
-escalation result that happens to set ``error_category`` for routing
-purposes); it still maps to ``escalated-approved`` per spec.
+blocking the commit or faking a sign-off.
 
 All trailer segments (role, backend, model, reason) are sanitized
 against newline characters before interpolation so a malicious or
@@ -77,7 +71,6 @@ Verdict = Literal[
     "approved",
     "approved-with-findings",
     "concerns-raised",
-    "escalated-approved",
     "review-skipped",
 ]
 
@@ -114,13 +107,10 @@ _TIMEOUT_SKIP_SIGNALS = frozenset(
 
 
 def compute_verdict(result: ReviewResult) -> Verdict:
-    """Map a ``ReviewResult`` to a four-value verdict.
+    """Map a completed ``ReviewResult`` to a sign-off verdict.
 
     Mapping (per ``specs/MS-D/spec.md``):
 
-    - ``error_category == "claude_cli_escalation"`` → ``escalated-approved``
-      (the result came from the cross-vendor escalation path, so the
-      sign-off records that vendor diversity).
     - At least one *actionable* concern-severity finding → ``concerns-raised``.
       A concern is actionable when it carries a concrete ``suggestion`` OR a
       diff-anchored location (``path`` + ``line``). A concern with NEITHER is
@@ -141,16 +131,9 @@ def compute_verdict(result: ReviewResult) -> Verdict:
     rather than raising — a timed-out review never ran to
     completion, so the pre-push gate should skip with a note (and
     no trailer) and let the cross-vendor gate carry the sign-off,
-    instead of blocking the commit. Any *other* errored disposition
-    still raises :class:`ValueError` — committing a sign-off trailer
-    for a review that genuinely failed would be misleading
-    provenance. The ``claude_cli_escalation`` case is checked first
-    so a successful escalation result (which sets ``error_category``
-    for routing but is NOT disposition=errored) still maps to
-    ``escalated-approved``.
+    instead of blocking the commit. Other failed or non-completed reviews
+    raise :class:`ValueError`. Routing metadata is not a verdict.
     """
-    if result.error_category == "claude_cli_escalation":
-        return "escalated-approved"
     if result.disposition == "errored":
         # A *local hot-tier* timeout degrades to a non-blocking skip (the
         # review never ran to completion); other errored categories — and
@@ -162,6 +145,8 @@ def compute_verdict(result: ReviewResult) -> Verdict:
         raise ValueError(
             f"cannot format sign-off trailer for errored review: {message}"
         )
+    if result.disposition != "posted" or result.error:
+        raise ValueError("cannot format sign-off trailer for a non-completed review")
 
     counts = _severity_counts(result)
     # Malformed severity stays loud — never silently downgraded.
@@ -243,10 +228,7 @@ def build_trailer(
     structured field so subagents can branch on it.
 
     ``reason`` is auto-derived from the finding histogram when not
-    supplied. An empty auto-reason for the ``approved`` and
-    ``escalated-approved`` verdicts is intentional (no reason fits
-    the trailer format for those cases). Caller-supplied ``reason``
-    overrides the auto-derived one for both shapes.
+    supplied. A clean approval omits the reason unless the caller supplies one.
 
     The ``review-skipped`` verdict (a timed-out review) is special:
     it returns ``{verdict, trailer_line: "", note}`` with an **empty**
@@ -294,8 +276,7 @@ def build_trailer(
 
     # The trailer emits the ``: <reason>`` segment whenever a
     # non-empty reason exists, regardless of verdict. Per the spec,
-    # ``approved`` and ``escalated-approved`` get an empty
-    # auto-reason (clean two-segment trailer), while
+    # ``approved`` gets an empty auto-reason (clean two-segment trailer), while
     # ``approved-with-findings`` and ``concerns-raised`` get a
     # populated auto-reason from the surviving-finding histogram.
     # Caller-supplied ``reason`` is honored on every verdict — a
@@ -362,9 +343,7 @@ def _auto_reason(result: ReviewResult, verdict: Verdict) -> str:
     ``UsageEvent.findings_filtered_count`` here (that field is
     telemetry, not trailer copy).
 
-    For ``approved`` / ``escalated-approved`` the reason is empty —
-    the trailer omits the segment so a clean approval reads
-    cleanly.
+    For ``approved`` the reason is empty unless the caller supplies it.
     """
     counts = _severity_counts(result)
 
@@ -410,7 +389,6 @@ def _auto_reason(result: ReviewResult, verdict: Verdict) -> str:
             return f"{n} concern{'s' if n != 1 else ''} discounted"
         return ""
 
-    # approved / escalated-approved.
     return ""
 
 

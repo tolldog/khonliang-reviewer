@@ -386,8 +386,8 @@ def _resolve_artifact_content(args: dict[str, Any]) -> tuple[str | None, dict | 
 
 #: Upper bound on the body window pulled for ``artifact_id`` ingestion. Specs
 #: top out ~25K chars (per fr_reviewer_19c871ab); 200K leaves generous room.
-#: The store's ``artifact_get`` is windowed; a larger artifact surfaces
-#: ``truncated: true`` and the reviewer reviews the (large) prefix.
+#: The store's ``artifact_get`` is windowed; reject a truncated prefix rather
+#: than reporting findings as if the omitted text had been reviewed.
 _ARTIFACT_GET_MAX_CHARS = 200_000
 
 #: Store artifact ``kind`` under which review_artifact results are persisted
@@ -589,20 +589,6 @@ def _spec_milestone_drift_findings(
     return findings
 
 
-def _artifact_route_note(path: str, title: str, body: str) -> dict[str, Any]:
-    """A holistic ``comment`` finding for a per-file routing problem in review_pr."""
-    return {
-        "severity": "comment",
-        "title": f"[{path}] {title}",
-        "body": body,
-        "category": "artifact-review",
-        "path": None,
-        "line": None,
-        "section": None,
-        "suggestion": None,
-    }
-
-
 def _split_diff_excluding(diff: str, exclude_paths: set[str]) -> str:
     """Return the unified diff with the excluded files' sections removed.
 
@@ -639,12 +625,15 @@ def _merge_review_results(*results: dict[str, Any]) -> dict[str, Any]:
         fs = r.get("findings")
         if isinstance(fs, list):
             findings.extend(fs)
+    failed = next((r for r in results if r.get("error")), None)
     merged: dict[str, Any] = {
         "summary": " | ".join(summaries) if summaries else "Review — no findings.",
         "findings": findings,
-        "disposition": "posted",
-        "error": "",
+        "disposition": "errored" if failed else "posted",
+        "error": failed["error"] if failed else "",
     }
+    if failed:
+        merged["error_category"] = failed.get("error_category", "")
     # Carry provider identity + usage from the first result that has it (the
     # primary code review in the mixed case) rather than hard-coding empties
     # or dropping it. ``verdicts`` rides the same rule: only the diff
@@ -653,7 +642,7 @@ def _merge_review_results(*results: dict[str, Any]) -> dict[str, Any]:
     # this carry a mixed PR under scoring_mode='binary_questions' would
     # silently drop the verdicts the caller asked for
     # (fr_khonliang-reviewer_a585ea3d PR C).
-    for key in ("backend", "model", "usage", "error_category", "verdicts"):
+    for key in ("backend", "model", "usage", "verdicts", "artifact_reviews"):
         for r in results:
             val = r.get(key)
             if val:
@@ -3166,25 +3155,26 @@ class ReviewerAgent(BaseAgent):
         """Review each changed artifact/spec file (full doc, spec rubric) and
         aggregate into one review_result for the shared GitHub post path.
 
-        Each file's full content is fetched at the PR head SHA (a diff carries
-        only hunks) and reviewed via ``review_artifact`` (kind=spec). Findings
-        are title-prefixed with the file path so the aggregated review names
-        which file each came from; they stay holistic and land in the review
-        body. A per-file fetch/review error becomes a ``comment`` finding
-        rather than failing the whole review. Not persisted — the posted
-        GitHub review is the record (per-file persistence is a follow-on).
+        Fetch each full document at the same head used for the diff. Return
+        per-file outcomes with provider identity when known. Retain findings
+        from completed passes, but a failed pass makes the review unpostable.
         """
         github = self._ensure_github_client()
         all_findings: list[dict[str, Any]] = []
         summaries: list[str] = []
+        file_reviews: list[dict[str, Any]] = []
         for path in artifact_paths:
+            entry: dict[str, Any] = {"path": path, "backend": "", "model": ""}
+            file_reviews.append(entry)
             try:
                 content = await github.get_file_content(
                     repo, path, metadata.head_sha
                 )
             except GithubClientError as exc:
-                all_findings.append(
-                    _artifact_route_note(path, "could not fetch file", str(exc))
+                entry.update(
+                    status="failed",
+                    error=f"could not fetch file: {exc}",
+                    error_category="github_fetch_failed",
                 )
                 continue
             try:
@@ -3194,21 +3184,40 @@ class ReviewerAgent(BaseAgent):
                         "project": repo,
                         "content": content,
                         "persist": False,
+                        "metadata": {
+                            "repo": repo,
+                            "pr_number": pr_number,
+                            "path": path,
+                            "base_sha": metadata.base_sha,
+                            "head_sha": metadata.head_sha,
+                        },
                         "backend": args.get("backend") or "",
                         "model": args.get("model"),
                     }
                 )
-            except Exception as exc:  # one bad file must not fail the PR review
-                all_findings.append(
-                    _artifact_route_note(path, "artifact review raised", str(exc))
+            except Exception as exc:
+                entry.update(
+                    status="failed",
+                    error=f"artifact review raised: {exc}",
+                    error_category="artifact_review_exception",
                 )
                 continue
-            if not isinstance(sub, dict) or sub.get("error"):
-                detail = sub.get("error") if isinstance(sub, dict) else "bad result"
-                all_findings.append(
-                    _artifact_route_note(path, "artifact review failed", str(detail))
+            if not isinstance(sub, dict):
+                entry.update(
+                    status="failed",
+                    error="artifact review returned an invalid result",
+                    error_category="artifact_review_failed",
                 )
                 continue
+            entry.update(backend=sub.get("backend", ""), model=sub.get("model", ""))
+            if sub.get("error") or sub.get("disposition") != "posted":
+                entry.update(
+                    status="failed",
+                    error=sub.get("error") or "artifact review did not complete",
+                    error_category=sub.get("error_category") or "artifact_review_failed",
+                )
+                continue
+            entry["status"] = "reviewed"
             for finding in sub.get("findings", []):
                 f = dict(finding)
                 f["title"] = f"[{path}] {f.get('title', '')}".strip()
@@ -3216,18 +3225,29 @@ class ReviewerAgent(BaseAgent):
             sub_summary = str(sub.get("summary") or "").strip()
             if sub_summary:
                 summaries.append(f"{path}: {sub_summary}")
+        failed_count = sum(entry["status"] == "failed" for entry in file_reviews)
+        error = (
+            f"Artifact review failed for {failed_count} of {len(file_reviews)} files."
+            if failed_count else ""
+        )
+        provider = next((entry for entry in file_reviews if entry["backend"]), {})
         return {
-            "summary": " | ".join(summaries) if summaries else "Artifact review — no findings.",
+            "summary": " | ".join(summaries) or error or "Artifact review — no findings.",
             "findings": all_findings,
-            "disposition": "posted",
-            "error": "",
-            "backend": "",
-            "model": "",
+            "disposition": "errored" if error else "posted",
+            "error": error,
+            "error_category": "artifact_review_failed" if error else "",
+            "backend": provider.get("backend", ""),
+            "model": provider.get("model", ""),
+            "artifact_reviews": file_reviews,
         }
 
     @handler("review_pr")
     async def handle_review_pr(self, args: dict[str, Any]) -> dict[str, Any]:
         """End-to-end: fetch PR, review via review_text, post back to GitHub.
+
+        Snapshot base and head before fetching content, and refuse to post if
+        either revision changes or any required artifact review fails.
 
         ``event`` defaults to ``"COMMENT"`` — the only event the reviewer
         agent is allowed to use autonomously. ``APPROVE`` is rejected at
@@ -3285,11 +3305,11 @@ class ReviewerAgent(BaseAgent):
 
         github = self._ensure_github_client()
         try:
-            # Fetches are independent; run them concurrently to halve
-            # end-to-end latency on high-latency GitHub API links.
-            metadata, diff = await asyncio.gather(
-                github.get_pr_metadata(repo, pr_number),
-                github.get_pr_diff(repo, pr_number),
+            metadata = await github.get_pr_metadata(repo, pr_number)
+            if not metadata.base_sha or not metadata.head_sha:
+                raise GithubClientError("PR metadata is missing its base or head SHA")
+            diff = await github.get_pr_diff(
+                repo, base_sha=metadata.base_sha, head_sha=metadata.head_sha
             )
         except GithubClientError as exc:
             return {"error": f"github fetch failed: {exc}"}
@@ -3361,13 +3381,14 @@ class ReviewerAgent(BaseAgent):
         # string when the review succeeded). Early-return only on a
         # truthy error message.
         if review_result.get("error"):
-            return review_result
+            return {**review_result, "pr": metadata.to_dict()}
 
         posted_body, posted_comments = _format_for_github(review_result)
 
         if dry_run:
             return {
                 **review_result,
+                "disposition": "dry_run",
                 "pr": metadata.to_dict(),
                 "github": {
                     "dry_run": True,
@@ -3378,18 +3399,37 @@ class ReviewerAgent(BaseAgent):
             }
 
         try:
+            current = await github.get_pr_metadata(repo, pr_number)
+        except GithubClientError as exc:
+            return {
+                **review_result,
+                "pr": metadata.to_dict(),
+                "disposition": "errored",
+                "error": f"github revision check failed: {exc}",
+            }
+        if (current.base_sha, current.head_sha) != (metadata.base_sha, metadata.head_sha):
+            return {
+                **review_result,
+                "pr": metadata.to_dict(),
+                "disposition": "errored",
+                "error_category": "stale_pr_revision",
+                "error": "PR base or head changed during review; review was not posted",
+            }
+
+        try:
             submitted = await github.submit_review(
                 repo,
                 pr_number,
                 body=posted_body,
                 comments=posted_comments,
                 event=event,
-                commit_sha=metadata.head_sha or None,
+                commit_sha=metadata.head_sha,
             )
         except GithubClientError as exc:
             return {
                 **review_result,
                 "pr": metadata.to_dict(),
+                "disposition": "errored",
                 "error": f"github post failed: {exc}",
             }
 
@@ -3434,6 +3474,14 @@ class ReviewerAgent(BaseAgent):
         if not isinstance(resp, dict) or "error" in resp:
             detail = resp.get("error") if isinstance(resp, dict) else "bad store response"
             return None, {"error": f"artifact_id {artifact_id!r} not retrievable: {detail}"}
+        if resp.get("truncated") is True:
+            return None, {
+                "artifact_id": artifact_id,
+                "coverage": "incomplete",
+                "disposition": "errored",
+                "error_category": "artifact_truncated",
+                "error": f"artifact {artifact_id!r} exceeds the review window; no review ran",
+            }
         text = resp.get("text")
         if not isinstance(text, str) or not text.strip():
             return None, {"error": f"artifact {artifact_id!r} has no text body"}
@@ -3605,6 +3653,8 @@ class ReviewerAgent(BaseAgent):
         spec/milestone→claude / fr→qwen routing), then **best-effort persists**
         the result as a store artifact and returns its id as
         ``review_artifact_id``. Pass ``persist=false`` to skip persistence.
+        A truncated store artifact returns incomplete coverage without running
+        a review or persisting a result.
         """
         try:
             kind = _resolve_artifact_kind(args.get("kind"))
