@@ -221,6 +221,26 @@ class ReviewerGithubClient:
             )
         return body
 
+    async def get_comparison_diff(self, repo: str, base_sha: str, head_sha: str) -> str:
+        """Fetch the three-dot diff between immutable revisions for approval."""
+        owner, name = _split_repo(repo)
+        operation = f"get_comparison_diff({repo}, {base_sha}...{head_sha})"
+        try:
+            client = await self._client_for_repo(repo)
+            resp = await client.arequest(
+                "GET",
+                f"/repos/{owner}/{name}/compare/{base_sha}...{head_sha}",
+                headers={"Accept": "application/vnd.github.v3.diff"},
+            )
+        except GithubClientError:
+            raise
+        except Exception as exc:
+            raise _classify(exc, operation) from exc
+        body = _response_text(resp)
+        if body is None:
+            raise GithubClientError(f"{operation}: no diff content in response")
+        return body
+
     async def get_file_content(self, repo: str, path: str, ref: str) -> str:
         """Return a file's full content at ``ref`` (commit SHA / branch).
 

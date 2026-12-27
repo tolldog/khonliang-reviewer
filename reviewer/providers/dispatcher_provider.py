@@ -63,6 +63,7 @@ from khonliang_reviewer import (
     UsageEvent,
 )
 
+from reviewer.providers._finding_severity import collect_raw_findings
 from reviewer.providers._prompt import (
     binary_questions_active,
     build_review_prompt,
@@ -477,9 +478,7 @@ def _parse_result(
         )
 
     summary = str(payload.get("summary", ""))
-    raw_findings = payload.get("findings") or []
-    if not isinstance(raw_findings, list):
-        raw_findings = []
+    raw_findings = collect_raw_findings(payload)
     findings = [
         ReviewFinding(
             severity=item.get("severity", "comment"),

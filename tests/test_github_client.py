@@ -186,6 +186,20 @@ async def test_client_classifies_fetch_failures():
         await client.get_pr_metadata("tolldog/example", 999)
 
 
+async def test_comparison_diff_uses_immutable_revisions():
+    diff = b"diff --git a/example b/example\n-old\n+new\n"
+
+    class _FakeGH:
+        async def arequest(self, method, path, *, headers):
+            assert method == "GET"
+            assert path == "/repos/tolldog/example/compare/base123...head456"
+            assert headers["Accept"] == "application/vnd.github.v3.diff"
+            return type("Response", (), {"content": diff})()
+
+    client = ReviewerGithubClient(gh_client=_FakeGH())
+    assert await client.get_comparison_diff("tolldog/example", "base123", "head456") == diff.decode()
+
+
 async def test_submit_review_forwards_payload():
     class _FakeReview:
         id = 123
@@ -219,7 +233,7 @@ async def test_submit_review_forwards_payload():
         7,
         body="body",
         comments=[{"path": "a", "line": 1, "body": "b", "side": "RIGHT"}],
-        event="COMMENT",
+        event="APPROVE",
         commit_sha="deadbeef",
     )
 
@@ -227,7 +241,7 @@ async def test_submit_review_forwards_payload():
     assert captured["name"] == "example"
     assert captured["pr_number"] == 7
     assert captured["kwargs"]["body"] == "body"
-    assert captured["kwargs"]["event"] == "COMMENT"
+    assert captured["kwargs"]["event"] == "APPROVE"
     assert captured["kwargs"]["commit_id"] == "deadbeef"
     assert len(captured["kwargs"]["comments"]) == 1
     assert submitted.id == 123

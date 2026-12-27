@@ -51,6 +51,9 @@ from khonliang_reviewer import (
 )
 
 from reviewer.distill import run_pipeline
+from reviewer.providers._finding_severity import (
+    approval_severities as raw_approval_severities,
+)
 from reviewer.rules.distill import Audience, BodyMode, DedupStrategy
 
 from reviewer.config.prompts import (
@@ -128,12 +131,9 @@ _SEVERITY_LABELS = {
 }
 
 
-#: GitHub-supported values for the ``event`` parameter on a review
-#: submission the reviewer agent is allowed to use. ``APPROVE`` is
-#: deliberately excluded: FR fr_developer_e72d8835 pins approval
-#: authority to humans. If a future FR ever grants machine approval,
-#: it should add the value here behind an explicit opt-in flag rather
-#: than being broadly accepted on the ``event`` arg.
+#: Events accepted without approval opt-in (AUTO is handled separately).
+#: Tim's decision amends fr_developer_e72d8835 to permit independent App
+#: approval; the gateway's plan approval remains the human authority.
 _VALID_REVIEW_EVENTS = frozenset({"COMMENT", "REQUEST_CHANGES", "PENDING"})
 
 
@@ -654,6 +654,8 @@ def _merge_review_results(*results: dict[str, Any]) -> dict[str, Any]:
     # this carry a mixed PR under scoring_mode='binary_questions' would
     # silently drop the verdicts the caller asked for
     # (fr_khonliang-reviewer_a585ea3d PR C).
+    if any(_pr_review_degraded(r) for r in results):
+        merged["partial"] = True
     for key in ("backend", "model", "usage", "error_category", "verdicts"):
         for r in results:
             val = r.get(key)
@@ -661,6 +663,16 @@ def _merge_review_results(*results: dict[str, Any]) -> dict[str, Any]:
                 merged[key] = val
                 break
     return merged
+
+
+def _pr_review_degraded(result: dict[str, Any]) -> bool:
+    return bool(
+        result.get("error")
+        or result.get("error_category")
+        or result.get("disposition") != "posted"
+        or result.get("fallback")
+        or result.get("partial")
+    )
 
 
 class DistillOverrideError(ValueError):
@@ -1943,7 +1955,9 @@ class ReviewerAgent(BaseAgent):
         ]
 
     @handler("review_text")
-    async def handle_review_text(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def handle_review_text(
+        self, args: dict[str, Any], *, approval_severities: set[str] | None = None
+    ) -> dict[str, Any]:
         kind = str(args.get("kind") or "").strip()
         if not kind:
             return {"error": "kind is required"}
@@ -2432,13 +2446,20 @@ class ReviewerAgent(BaseAgent):
             except EvaluatorError as exc:
                 return {"error": str(exc)}
 
-        if consensus_runs > 1:
-            result = await self._run_consensus(
-                provider, request, consensus_runs, consensus_min
-            )
-        else:
-            result = await provider.review(request)
-
+        severity_token = (
+            raw_approval_severities.set(approval_severities)
+            if approval_severities is not None else None
+        )
+        try:
+            if consensus_runs > 1:
+                result = await self._run_consensus(
+                    provider, request, consensus_runs, consensus_min
+                )
+            else:
+                result = await provider.review(request)
+        finally:
+            if severity_token is not None:
+                raw_approval_severities.reset(severity_token)
         # Evaluator-hot pass (fr_reviewer_cb081fa8 second cut). Runs
         # AFTER consensus consolidation but BEFORE severity_floor —
         # the evaluator sees pre-floor findings so it can drop nits
@@ -2466,6 +2487,10 @@ class ReviewerAgent(BaseAgent):
         # the ``audit_corpus`` audience short-circuits the whole
         # pipeline so audit / benchmark callers always see raw
         # provider output.
+        if approval_severities is not None:
+            approval_severities.update(
+                f.severity if isinstance(f.severity, str) else "" for f in result.findings
+            )
         result = run_pipeline(result, distill_config)
         await self._record_usage(result)
 
@@ -3163,6 +3188,8 @@ class ReviewerAgent(BaseAgent):
         metadata: Any,
         artifact_paths: list[str],
         args: dict[str, Any],
+        *,
+        approval_severities: set[str] | None = None,
     ) -> dict[str, Any]:
         """Review each changed artifact/spec file (full doc, spec rubric) and
         aggregate into one review_result for the shared GitHub post path.
@@ -3178,6 +3205,7 @@ class ReviewerAgent(BaseAgent):
         github = self._ensure_github_client()
         all_findings: list[dict[str, Any]] = []
         summaries: list[str] = []
+        partial = False
         for path in artifact_paths:
             try:
                 content = await github.get_file_content(
@@ -3187,6 +3215,7 @@ class ReviewerAgent(BaseAgent):
                 all_findings.append(
                     _artifact_route_note(path, "could not fetch file", str(exc))
                 )
+                partial = True
                 continue
             try:
                 sub = await self.handle_review_artifact(
@@ -3197,19 +3226,24 @@ class ReviewerAgent(BaseAgent):
                         "persist": False,
                         "backend": args.get("backend") or "",
                         "model": args.get("model"),
-                    }
+                    },
+                    **({"approval_severities": approval_severities}
+                       if approval_severities is not None else {}),
                 )
             except Exception as exc:  # one bad file must not fail the PR review
                 all_findings.append(
                     _artifact_route_note(path, "artifact review raised", str(exc))
                 )
+                partial = True
                 continue
             if not isinstance(sub, dict) or sub.get("error"):
                 detail = sub.get("error") if isinstance(sub, dict) else "bad result"
                 all_findings.append(
                     _artifact_route_note(path, "artifact review failed", str(detail))
                 )
+                partial = True
                 continue
+            partial = partial or _pr_review_degraded(sub)
             for finding in sub.get("findings", []):
                 f = dict(finding)
                 f["title"] = f"[{path}] {f.get('title', '')}".strip()
@@ -3220,6 +3254,7 @@ class ReviewerAgent(BaseAgent):
         return {
             "summary": " | ".join(summaries) if summaries else "Artifact review — no findings.",
             "findings": all_findings,
+            **({"partial": True} if partial else {}),
             "disposition": "posted",
             "error": "",
             "backend": "",
@@ -3230,11 +3265,11 @@ class ReviewerAgent(BaseAgent):
     async def handle_review_pr(self, args: dict[str, Any]) -> dict[str, Any]:
         """End-to-end: fetch PR, review via review_text, post back to GitHub.
 
-        ``event`` defaults to ``"COMMENT"`` — the only event the reviewer
-        agent is allowed to use autonomously. ``APPROVE`` is rejected at
-        the validation step (approval authority stays human per FR).
-        ``REQUEST_CHANGES`` / ``PENDING`` are still accepted for operator
-        tooling + human-in-the-loop scenarios.
+        ``event`` defaults to ``"COMMENT"``. ``AUTO`` also comments unless
+        approval is enabled. Under Tim's decision (fr_developer_e72d8835 as
+        amended), ``AUTO`` and ``APPROVE`` can submit independent GitHub App
+        approval only with explicit configuration and a complete, eligible
+        review of the current head. Gateway plan approval remains human.
         """
         repo = str(args.get("repo") or "").strip()
         if not repo:
@@ -3264,14 +3299,47 @@ class ReviewerAgent(BaseAgent):
             }
         dry_run = dry_run_raw
         event_raw = str(args.get("event") or "COMMENT").strip().upper()
-        if event_raw not in _VALID_REVIEW_EVENTS:
+        approval = (
+            self._load_config().get("approval") if event_raw in {"AUTO", "APPROVE"} else None
+        )
+        if not isinstance(approval, dict):
+            approval = {}
+        deciding_approval = approval.get("allow_approve") is True
+        if event_raw not in _VALID_REVIEW_EVENTS and event_raw != "AUTO" and not (
+            event_raw == "APPROVE" and deciding_approval
+        ):
             return {
                 "error": (
                     "event must be one of "
                     f"{sorted(_VALID_REVIEW_EVENTS)}; got {event_raw!r}"
-                )
+                ),
+                "event_requested": event_raw,
+                "event_submitted": None,
+                "approve_blocked_reason": (
+                    "approval_disabled" if event_raw == "APPROVE" else None
+                ),
             }
-        event = event_raw
+        event = "COMMENT" if event_raw == "AUTO" else event_raw
+        event_info: dict[str, Any] = {
+            "event_requested": event_raw,
+            "event_submitted": None,
+            "approve_blocked_reason": (
+                "approval_disabled" if event_raw == "AUTO" and not deciding_approval else None
+            ),
+        }
+        approval_severities: set[str] | None = set() if deciding_approval else None
+        approval_kwargs = (
+            {"approval_severities": approval_severities} if deciding_approval else {}
+        )
+        max_severity = approval.get("max_severity_for_approve", "nit")
+        if deciding_approval and (
+            not isinstance(max_severity, str) or max_severity not in SEVERITY_ORDER
+        ):
+            return {
+                **event_info,
+                "approve_blocked_reason": "invalid_approval_config",
+                "error": "approval.max_severity_for_approve must be nit, comment, or concern",
+            }
 
         # Validate ``scoring_mode`` eagerly (fr_khonliang-reviewer_a585ea3d
         # PR C). The value is forwarded to the diff-pipeline review_text call
@@ -3282,18 +3350,32 @@ class ReviewerAgent(BaseAgent):
         try:
             _resolve_scoring_mode(args.get("scoring_mode"))
         except ScoringModeError as exc:
-            return {"error": str(exc)}
+            return {**event_info, "error": str(exc)}
 
+        pinned_diff = False
         try:
             github = self._ensure_github_client()
-            # Fetches are independent; run them concurrently to halve
-            # end-to-end latency on high-latency GitHub API links.
-            metadata, diff = await asyncio.gather(
-                github.get_pr_metadata(repo, pr_number),
-                github.get_pr_diff(repo, pr_number),
-            )
+            if deciding_approval:
+                metadata = await github.get_pr_metadata(repo, pr_number)
+                if metadata.base_sha and metadata.head_sha:
+                    try:
+                        diff = await github.get_comparison_diff(
+                            repo, metadata.base_sha, metadata.head_sha
+                        )
+                        pinned_diff = True
+                    except GithubClientError:
+                        # A live PR diff is still useful for feedback, but
+                        # cannot prove which revision was reviewed.
+                        diff = await github.get_pr_diff(repo, pr_number)
+                else:
+                    diff = await github.get_pr_diff(repo, pr_number)
+            else:
+                metadata, diff = await asyncio.gather(
+                    github.get_pr_metadata(repo, pr_number),
+                    github.get_pr_diff(repo, pr_number),
+                )
         except GithubClientError as exc:
-            return {"error": f"github fetch failed: {exc}"}
+            return {**event_info, "error": f"github fetch failed: {exc}"}
 
         # Per-file routing (fr_reviewer_19c871ab + fr_reviewer_f6afdca9):
         # artifact/spec files (specs/*.md) go through the artifact-review
@@ -3307,7 +3389,7 @@ class ReviewerAgent(BaseAgent):
         artifact_paths = [p for p in changed_paths if _is_artifact_pr_file(p)]
         if changed_paths and len(artifact_paths) == len(changed_paths):
             review_result = await self._review_pr_artifacts(
-                repo, pr_number, metadata, artifact_paths, args
+                repo, pr_number, metadata, artifact_paths, args, **approval_kwargs
             )
         else:
             # Code review over the diff — with artifact-file sections removed
@@ -3342,12 +3424,12 @@ class ReviewerAgent(BaseAgent):
                     # the structured error on an unknown mode.
                     "scoring_mode": args.get("scoring_mode") or "",
                 }
-                code_result = await self.handle_review_text(review_args)
-                if code_result.get("error"):
-                    return code_result
-            if artifact_paths:
+                code_result = await self.handle_review_text(review_args, **approval_kwargs)
+            if code_result and code_result.get("error"):
+                review_result = code_result
+            elif artifact_paths:
                 artifact_result = await self._review_pr_artifacts(
-                    repo, pr_number, metadata, artifact_paths, args
+                    repo, pr_number, metadata, artifact_paths, args, **approval_kwargs
                 )
                 parts = [code_result, artifact_result] if code_result else [artifact_result]
                 review_result = _merge_review_results(*parts)
@@ -3357,18 +3439,66 @@ class ReviewerAgent(BaseAgent):
                     "findings": [],
                     "disposition": "posted",
                     "error": "",
+                    **({"partial": True} if deciding_approval else {}),
                 }
-        # ReviewResult.to_dict() always carries an ``error`` key (empty
-        # string when the review succeeded). Early-return only on a
-        # truthy error message.
         if review_result.get("error"):
-            return review_result
+            if deciding_approval:
+                event_info["approve_blocked_reason"] = "review_degraded"
+            return {**review_result, **event_info}
 
         posted_body, posted_comments = _format_for_github(review_result)
+        if approval_severities is not None:
+            approval_severities.update(
+                severity if isinstance(severity := f.get("severity"), str) else ""
+                for f in review_result.get("findings", [])
+            )
+            blocked = None
+            if _pr_review_degraded(review_result):
+                blocked = "review_degraded"
+            elif any(
+                s not in SEVERITY_ORDER or severity_rank(s) > severity_rank(max_severity)
+                for s in approval_severities
+            ):
+                blocked = "findings_exceed_threshold"
+            elif not pinned_diff:
+                blocked = "head_unavailable"
+            else:
+                try:
+                    review_identity = await github.whoami()
+                except GithubClientError:
+                    review_identity = None
+                if not review_identity or not metadata.author:
+                    blocked = "identity_unavailable"
+                elif metadata.author.casefold() == review_identity.casefold():
+                    blocked = "self_authored"
+
+            if blocked is None and not dry_run:
+                try:
+                    current_head = (await github.get_pr_metadata(repo, pr_number)).head_sha
+                except GithubClientError:
+                    blocked = "head_unavailable"
+                else:
+                    if not current_head:
+                        blocked = "head_unavailable"
+                    elif current_head != metadata.head_sha:
+                        blocked = "head_changed"
+
+            if blocked is None:
+                event = "APPROVE"
+            elif blocked == "head_changed":
+                event = "COMMENT"
+                posted_body += "\n\nApproval not submitted: the PR head changed during review."
+            else:
+                event = (
+                    "REQUEST_CHANGES" if event_raw == "AUTO" and "concern" in approval_severities
+                    else "COMMENT"
+                )
+            event_info["approve_blocked_reason"] = blocked
 
         if dry_run:
             return {
                 **review_result,
+                **event_info,
                 "pr": metadata.to_dict(),
                 "github": {
                     "dry_run": True,
@@ -3390,12 +3520,15 @@ class ReviewerAgent(BaseAgent):
         except GithubClientError as exc:
             return {
                 **review_result,
+                **event_info,
                 "pr": metadata.to_dict(),
                 "error": f"github post failed: {exc}",
             }
 
         return {
             **review_result,
+            **event_info,
+            "event_submitted": event,
             "pr": metadata.to_dict(),
             "github": {
                 "dry_run": False,
@@ -3594,7 +3727,9 @@ class ReviewerAgent(BaseAgent):
         )
 
     @handler("review_artifact")
-    async def handle_review_artifact(self, args: dict[str, Any]) -> dict[str, Any]:
+    async def handle_review_artifact(
+        self, args: dict[str, Any], *, approval_severities: set[str] | None = None
+    ) -> dict[str, Any]:
         """Review a planning artifact (FR / spec / milestone) as a full document.
 
         Sibling to ``review_diff``/``review_pr`` for the artifact-review
@@ -3670,8 +3805,11 @@ class ReviewerAgent(BaseAgent):
         forwarded["kind"] = kind
         forwarded["content"] = content
         forwarded["metadata"] = metadata
-        result = await self.handle_review_text(forwarded)
-
+        result = await self.handle_review_text(
+            forwarded,
+            **({"approval_severities": approval_severities}
+               if approval_severities is not None else {}),
+        )
         # Deterministic cross-reference findings for any FR ids the artifact
         # references (e.g. a milestone's cluster). Appended post-distill so the
         # structural concerns always surface; runs only on a clean review.
