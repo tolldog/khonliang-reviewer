@@ -115,15 +115,22 @@ class GithubAppCredentials:
                                 )
                             installation_id = installations[0]["id"]
                     operation = f"mint installation token for installation {installation_id}"
-                    minted = app.request(
-                        "POST", f"/app/installations/{installation_id}/access_tokens", json={}
-                    ).json()
-                    expires = datetime.fromisoformat(minted["expires_at"])
-                    token = minted["token"]
-                    if not isinstance(token, str) or not token or expires.tzinfo is None:
-                        raise GithubAuthError("GitHub App returned an invalid installation token response")
+                    try:
+                        minted = app.request(
+                            "POST", f"/app/installations/{installation_id}/access_tokens", json={}
+                        ).json()
+                        expires = datetime.fromisoformat(minted["expires_at"])
+                        token = minted["token"]
+                        if not isinstance(token, str) or not token or expires.tzinfo is None:
+                            raise GithubAuthError("GitHub App returned an invalid installation token response")
+                    except Exception:
+                        # A reinstall can change the repo's installation ID.
+                        if self._config.installation_id is None:
+                            self._installations.pop(repo, None)
+                        raise
                     self._tokens[installation_id] = (token, expires - timedelta(minutes=5))
-                    self._installations[repo] = installation_id
+                    if self._config.installation_id is None:
+                        self._installations[repo] = installation_id
                     return token
             except GithubAuthError:
                 raise
@@ -156,10 +163,10 @@ class GithubAppCredentials:
                 info = os.fstat(key_file.fileno())
                 if not stat.S_ISREG(info.st_mode):
                     raise GithubAuthError(f"GitHub App key must be a regular file: {path}")
-                if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                if info.st_uid != os.getuid() or info.st_mode & 0o077:
                     raise GithubAuthError(
-                        f"GitHub App key must be owned by the agent user and not "
-                        f"group- or world-writable: {path}"
+                        f"GitHub App key must be owned by the agent user and "
+                        f"must not be accessible by group or others: {path}"
                     )
                 private_key = key_file.read()
         except (OSError, UnicodeError, ValueError):

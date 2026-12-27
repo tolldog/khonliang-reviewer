@@ -1,5 +1,6 @@
 """GitHub App credential tests using local signing and a fake GitHub API."""
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -48,7 +49,7 @@ def fake_github(monkeypatch, signing_key):
     monkeypatch.setattr(sdk_app, "datetime", Clock)
     api = SimpleNamespace(
         clock=Clock, requests=[], claims=[], minted=0,
-        installations=[{"id": 17}], failure=None,
+        installations=[{"id": 17}], repo_installation=17, failure=None,
     )
 
     def respond(request):
@@ -67,7 +68,7 @@ def fake_github(monkeypatch, signing_key):
         if path == "/app/installations":
             return httpx.Response(200, json=api.installations)
         if path == "/repos/org/repo/installation":
-            return httpx.Response(200, json={"id": 17})
+            return httpx.Response(200, json={"id": api.repo_installation})
         if path == "/repos/other/repo/installation":
             return httpx.Response(200, json={"id": 18})
         assert path in {"/app/installations/17/access_tokens", "/app/installations/18/access_tokens"}
@@ -138,6 +139,35 @@ def test_discover_installation_for_each_repo(key_path, fake_github):
     ]
 
 
+def test_mint_failure_rediscovers_reinstalled_app(key_path, fake_github):
+    app = app_credentials(key_path, installation=None)
+    assert app.token("org/repo") == "fake-installation-1"
+    fake_github.clock.current += timedelta(minutes=55)
+    fake_github.repo_installation = 18
+    fake_github.failure = 404
+    with pytest.raises(GithubAuthError, match="installation 17.*HTTP 404"):
+        app.token("org/repo")
+
+    fake_github.failure = None
+    assert app.token("org/repo") == "fake-installation-2"
+    assert fake_github.requests[-3:] == [
+        ("POST", "/app/installations/17/access_tokens"),
+        ("GET", "/repos/org/repo/installation"),
+        ("POST", "/app/installations/18/access_tokens"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_concurrent_token_calls_mint_once(key_path, fake_github):
+    app = app_credentials(key_path)
+    tokens = await asyncio.gather(
+        asyncio.to_thread(app.token, "org/repo"),
+        asyncio.to_thread(app.token, "org/repo"),
+    )
+    assert tokens == ["fake-installation-1", "fake-installation-1"]
+    assert fake_github.requests == [("POST", "/app/installations/17/access_tokens")]
+
+
 def test_discover_only_installation_without_repo(key_path, fake_github):
     app = app_credentials(key_path, installation=None)
     assert app.token(None) == "fake-installation-1"
@@ -154,12 +184,20 @@ def test_no_repo_requires_exactly_one_installation(key_path, fake_github, instal
         app.token(None)
 
 
-@pytest.mark.parametrize("mode", [0o620, 0o602])
-def test_writable_key_rejected(monkeypatch, key_path, mode):
+@pytest.mark.parametrize("mode", [0o620, 0o602, 0o640, 0o604])
+def test_key_accessible_by_group_or_others_rejected(monkeypatch, key_path, mode):
     monkeypatch.setenv("GITHUB_TOKEN", "personal-token")
     key_path.chmod(mode)
-    with pytest.raises(GithubAuthError, match="group- or world-writable"):
+    with pytest.raises(GithubAuthError, match="must not be accessible by group or others"):
         get_github_token(github_app=app_credentials(key_path))
+
+
+def test_symlink_to_publicly_readable_key_rejected(tmp_path, key_path):
+    key_path.chmod(0o644)
+    link = tmp_path / "app-link.pem"
+    link.symlink_to(key_path)
+    with pytest.raises(GithubAuthError, match="must not be accessible by group or others"):
+        get_github_token(github_app=app_credentials(link))
 
 
 def test_wrong_owner_rejected(monkeypatch, key_path):

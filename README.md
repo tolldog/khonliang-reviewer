@@ -73,8 +73,9 @@ on the repositories it reviews, with **Pull requests: Read and write** and
 **Contents**, **Checks**, and **Metadata: Read-only** permissions.
 
 Install the PEM outside the checkout at the path shown above, owned by the
-agent user (for example, `khonliang`) with mode `0600`. Do not commit the
-PEM or put its contents in YAML. If App authentication fails, the reviewer
+agent user (for example, `khonliang`) with mode `0600`. The reviewer rejects
+keys accessible by group or others. Do not commit the PEM or put its contents
+in YAML. If App authentication fails, the reviewer
 reports an error without falling back to personal credentials. Omit the
 whole block to keep using `GITHUB_TOKEN`, `GH_TOKEN`, then `gh auth token`.
 This setting does not change GitHub Copilot provider authentication.
