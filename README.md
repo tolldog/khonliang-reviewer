@@ -85,6 +85,29 @@ Its `review_identity` is `khonliang-reviewer[bot]` for this App, or `null`
 if App auth is not configured. Identity lookup failures are reported in
 `review_identity_error`.
 
+### Independent GitHub App approval (opt-in)
+
+```yaml
+approval:
+  allow_approve: false
+  max_severity_for_approve: "nit"
+```
+
+Set `approval.allow_approve` to `true` to let `review_pr` submit independent
+approval as the GitHub App. Gateway plan approval remains the human authority.
+`review_pr` still defaults to `COMMENT`. With approval off, `AUTO` posts a
+comment and explicit `APPROVE` is rejected.
+
+With approval enabled, `AUTO` and `APPROVE` can approve only a complete,
+non-degraded review of the still-current PR head, where no finding exceeds
+`approval.max_severity_for_approve` (`nit` < `comment` < `concern`, inclusive).
+The App never approves its own PRs. If approval is blocked, `AUTO` requests
+changes for a `concern` and otherwise comments; explicit `APPROVE` comments.
+If the head moves before approval is submitted, the review is posted as a
+comment with a note. Responses report `event_requested`, `event_submitted`
+(null when nothing was posted), and `approve_blocked_reason` (null when not
+blocked).
+
 ### Claude backend provisioning (optional)
 
 The Claude-via-CLI provider needs a subscription OAuth token. This is not an

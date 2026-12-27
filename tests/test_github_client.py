@@ -186,6 +186,20 @@ async def test_client_classifies_fetch_failures():
         await client.get_pr_metadata("tolldog/example", 999)
 
 
+async def test_comparison_diff_uses_immutable_revisions():
+    diff = b"diff --git a/example b/example\n-old\n+new\n"
+
+    class _FakeGH:
+        async def arequest(self, method, path, *, headers):
+            assert method == "GET"
+            assert path == "/repos/tolldog/example/compare/base123...head456"
+            assert headers["Accept"] == "application/vnd.github.v3.diff"
+            return type("Response", (), {"content": diff})()
+
+    client = ReviewerGithubClient(gh_client=_FakeGH())
+    assert await client.get_comparison_diff("tolldog/example", "base123", "head456") == diff.decode()
+
+
 async def test_submit_review_forwards_payload():
     class _FakeReview:
         id = 123

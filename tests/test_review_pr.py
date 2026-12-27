@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Any
 
+import pytest
 from khonliang_bus.testing import AgentTestHarness
 
 from khonliang_reviewer import (
@@ -254,12 +256,14 @@ def _make_result(
     *,
     summary: str = "ok",
     findings: list[ReviewFinding] | None = None,
+    error_category: str = "",
 ) -> ReviewResult:
     return ReviewResult(
         request_id="req-pr",
         summary=summary,
         findings=findings or [],
         disposition="posted",
+        error_category=error_category,
         backend="ollama",
         model="qwen2.5-coder:14b",
         usage=UsageEvent(
@@ -286,6 +290,8 @@ class _FakeGithub:
         submit_error: Exception | None = None,
         file_contents: dict[str, str] | None = None,
         file_content_error: Exception | None = None,
+        current_head: str | None = None,
+        author: str = "contributor",
     ):
         self._metadata = metadata or PRMetadata(
             repo="tolldog/example",
@@ -294,7 +300,12 @@ class _FakeGithub:
             head_sha="abc123",
             head_ref="feat/x",
             base_ref="main",
+            base_sha="base123",
+            author=author,
         )
+        self._current_head = current_head
+        self._metadata_fetches = 0
+        self.comparison_refs: list[tuple[str, str]] = []
         self._diff = diff
         self._submit_result = submit_result or SubmittedReview(
             id=999, html_url="https://gh/tolldog/example/pull/42#pullrequestreview-999",
@@ -319,7 +330,17 @@ class _FakeGithub:
     async def get_pr_metadata(self, repo: str, pr_number: int) -> PRMetadata:
         if self._metadata_error is not None:
             raise self._metadata_error
+        self._metadata_fetches += 1
+        if self._metadata_fetches > 1 and self._current_head is not None:
+            return replace(self._metadata, head_sha=self._current_head)
         return self._metadata
+
+    async def whoami(self) -> str:
+        return "khonliang-reviewer[bot]"
+
+    async def get_comparison_diff(self, repo: str, base_sha: str, head_sha: str) -> str:
+        self.comparison_refs.append((base_sha, head_sha))
+        return self._diff
 
     async def get_pr_diff(self, repo: str, pr_number: int) -> str:
         if self._diff_error is not None:
@@ -348,6 +369,7 @@ def _make_harness(
     provider: _RecordingProvider,
     *,
     github: _FakeGithub | None = None,
+    config_path: str = "",
 ) -> AgentTestHarness:
     # Register the fake under BOTH the explicit "ollama" name (for
     # caller-pinned backend tests) and the rule-table default backend
@@ -363,6 +385,7 @@ def _make_harness(
         ReviewerAgent,
         selector=selector,
         github_client=github or _FakeGithub(),
+        config_path=config_path,
     )
 
 
@@ -516,7 +539,7 @@ async def test_review_pr_rejects_unsupported_event():
 
 
 async def test_review_pr_rejects_approve_event():
-    """Approval authority is human-only per FR; the skill must refuse APPROVE."""
+    """Without an explicit opt-in, keep rejecting APPROVE before reviewing."""
     provider = _RecordingProvider("ollama", _make_result())
     github = _FakeGithub()
     harness = _make_harness(provider, github=github)
@@ -527,10 +550,86 @@ async def test_review_pr_rejects_approve_event():
     )
 
     assert "error" in result
-    assert "APPROVE" in result["error"]
+    assert result["error"] == (
+        "event must be one of ['COMMENT', 'PENDING', 'REQUEST_CHANGES']; got 'APPROVE'"
+    )
+    assert result["event_requested"] == "APPROVE"
+    assert result["event_submitted"] is None
+    assert result["approve_blocked_reason"] == "approval_disabled"
     # Provider + GitHub never touched
     assert github.submit_calls == []
     assert provider.last_request is None
+
+
+async def test_review_pr_auto_without_opt_in_comments_even_with_concern():
+    provider = _RecordingProvider(
+        "ollama",
+        _make_result(findings=[ReviewFinding(severity="concern", title="Bug", body="Details")]),
+    )
+    github = _FakeGithub()
+    result = await _make_harness(provider, github=github).call(
+        "review_pr", {"repo": "tolldog/example", "pr_number": 42, "event": "AUTO"}
+    )
+    assert github.submit_calls[0]["event"] == result["event_submitted"] == "COMMENT"
+    assert result["event_requested"] == "AUTO"
+    assert result["approve_blocked_reason"] == "approval_disabled"
+
+
+@pytest.mark.parametrize(
+    ("requested", "severity", "threshold", "author", "head", "category", "expected", "reason"),
+    [
+        ("AUTO", None, "nit", "contributor", None, "", "APPROVE", None),
+        ("APPROVE", None, "nit", "contributor", None, "", "APPROVE", None),
+        ("AUTO", "comment", "comment", "contributor", None, "", "APPROVE", None),
+        ("AUTO", "nit", "nit", "contributor", None, "", "APPROVE", None),
+        ("AUTO", "concern", "nit", "contributor", None, "", "REQUEST_CHANGES", "findings_exceed_threshold"),
+        ("APPROVE", "concern", "nit", "contributor", None, "", "COMMENT", "findings_exceed_threshold"),
+        ("AUTO", None, "nit", "contributor", "new456", "", "COMMENT", "head_changed"),
+        ("AUTO", None, "nit", "contributor", None, "parse_error", "COMMENT", "review_degraded"),
+        ("APPROVE", None, "nit", "KHONLIANG-REVIEWER[bot]", None, "", "COMMENT", "self_authored"),
+    ],
+)
+async def test_review_pr_opt_in_approval(
+    tmp_path, requested, severity, threshold, author, head, category, expected, reason
+):
+    config = tmp_path / "reviewer.yaml"
+    config.write_text(
+        f"approval:\n  allow_approve: true\n  max_severity_for_approve: {threshold}\n",
+        encoding="utf-8",
+    )
+    findings = [ReviewFinding(severity=severity, title="Finding", body="Details")] if severity else []
+    provider = _RecordingProvider(
+        "ollama", _make_result(findings=findings, error_category=category)
+    )
+    github = _FakeGithub(author=author, current_head=head)
+    result = await _make_harness(provider, github=github, config_path=str(config)).call(
+        "review_pr", {"repo": "tolldog/example", "pr_number": 42, "event": requested}
+    )
+    assert result["event_requested"] == requested
+    assert result["event_submitted"] == expected
+    assert result["approve_blocked_reason"] == reason
+    (submission,) = github.submit_calls
+    assert submission["event"] == expected
+    if expected == "APPROVE":
+        assert github.comparison_refs == [("base123", "abc123")]
+        assert submission["commit_sha"] == "abc123"
+    if reason == "head_changed":
+        assert "PR head changed" in submission["body"]
+
+
+async def test_review_pr_partial_artifact_review_cannot_approve(tmp_path):
+    config = tmp_path / "reviewer.yaml"
+    config.write_text(
+        "approval:\n  allow_approve: true\n  max_severity_for_approve: concern\n",
+        encoding="utf-8",
+    )
+    github = _FakeGithub(diff="diff --git a/specs/missing.md b/specs/missing.md\n")
+    provider = _RecordingProvider("ollama", _make_result())
+    result = await _make_harness(provider, github=github, config_path=str(config)).call(
+        "review_pr", {"repo": "tolldog/example", "pr_number": 42, "event": "AUTO"}
+    )
+    assert github.submit_calls[0]["event"] == result["event_submitted"] == "COMMENT"
+    assert result["approve_blocked_reason"] == "review_degraded"
 
 
 # ---------------------------------------------------------------------------
