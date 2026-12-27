@@ -7,18 +7,19 @@ functional-boundary rule: reviewer owns its own review posting, and
 the only cross-agent link to developer is through bus events + review
 ingestion on the consumer side.
 
-Token discovery order:
-    1. explicit ``token`` kwarg
-    2. ``reviewer.credentials.get_github_token()`` chain
-       (``GITHUB_TOKEN`` -> ``GH_TOKEN`` -> ``gh auth token``)
-    3. unauthenticated read (public repos only; review posting will 401)
+Configured GitHub App authentication takes precedence. Otherwise use an
+explicit token, the personal credential chain, or unauthenticated reads.
 """
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote as _urlquote
+
+if TYPE_CHECKING:
+    from reviewer.credentials import GithubAppCredentials
 
 
 class GithubClientError(RuntimeError):
@@ -103,15 +104,29 @@ class ReviewerGithubClient:
         token: str | None = None,
         *,
         gh_client: Any | None = None,
+        github_app: GithubAppCredentials | None = None,
     ):
-        # Credential discovery lives in reviewer.credentials so this
-        # repo never grows its own keyring / file-reading logic. An
-        # explicit ``token`` kwarg still wins; otherwise we ask the
-        # credentials module which in turn chains env vars + gh's CLI.
-        from reviewer.credentials import get_github_token
-
-        self._token = token or get_github_token()
+        self._github_app = github_app
+        self._token = None if github_app is not None else token
         self._gh: Any = gh_client
+
+    async def whoami(self) -> str | None:
+        """Return the GitHub App login, or None when App auth is not configured."""
+        if self._github_app is None:
+            return None
+        return await asyncio.to_thread(self._github_app.whoami)
+
+    async def _client_for_repo(self, repo: str) -> Any:
+        if self._github_app is not None:
+            from reviewer.credentials import get_github_token
+
+            token = await asyncio.to_thread(
+                get_github_token, github_app=self._github_app, repo=repo
+            )
+            if token != self._token:
+                self._gh = None
+                self._token = token
+        return self._client()
 
     def _client(self) -> Any:
         if self._gh is None:
@@ -133,7 +148,12 @@ class ReviewerGithubClient:
             # the bus skill (review_pr) will surface
             # ``error_category="backend_error"`` with the kwarg name in
             # the message, which is the diagnostic operators need.
-            self._gh = GitHub(auth=self._token) if self._token else GitHub()
+            token = self._token
+            if not token and self._github_app is None:
+                from reviewer.credentials import get_github_token
+
+                token = get_github_token()
+            self._gh = GitHub(auth=token) if token else GitHub()
         return self._gh
 
     # -- reads ---------------------------------------------------------
@@ -143,9 +163,12 @@ class ReviewerGithubClient:
         if the repo/PR doesn't exist (or isn't visible to the token)."""
         owner, name = _split_repo(repo)
         try:
-            resp = await self._client().rest.pulls.async_get(
+            client = await self._client_for_repo(repo)
+            resp = await client.rest.pulls.async_get(
                 owner, name, int(pr_number)
             )
+        except GithubClientError:
+            raise
         except Exception as exc:  # githubkit raises various types
             raise _classify(exc, f"get_pr_metadata({repo}#{pr_number})") from exc
 
@@ -178,11 +201,14 @@ class ReviewerGithubClient:
         """
         owner, name = _split_repo(repo)
         try:
-            resp = await self._client().arequest(
+            client = await self._client_for_repo(repo)
+            resp = await client.arequest(
                 "GET",
                 f"/repos/{owner}/{name}/pulls/{int(pr_number)}",
                 headers={"Accept": "application/vnd.github.v3.diff"},
             )
+        except GithubClientError:
+            raise
         except Exception as exc:
             raise _classify(exc, f"get_pr_diff({repo}#{pr_number})") from exc
 
@@ -206,11 +232,14 @@ class ReviewerGithubClient:
         owner, name = _split_repo(repo)
         encoded = _urlquote(path.strip().lstrip("/"))
         try:
-            resp = await self._client().arequest(
+            client = await self._client_for_repo(repo)
+            resp = await client.arequest(
                 "GET",
                 f"/repos/{owner}/{name}/contents/{encoded}?ref={_urlquote(ref)}",
                 headers={"Accept": "application/vnd.github.raw"},
             )
+        except GithubClientError:
+            raise
         except Exception as exc:
             raise _classify(exc, f"get_file_content({repo}:{path}@{ref})") from exc
         body = _response_text(resp)
@@ -250,9 +279,12 @@ class ReviewerGithubClient:
         if commit_sha:
             payload["commit_id"] = commit_sha
         try:
-            resp = await self._client().rest.pulls.async_create_review(
+            client = await self._client_for_repo(repo)
+            resp = await client.rest.pulls.async_create_review(
                 owner, name, int(pr_number), **payload
             )
+        except GithubClientError:
+            raise
         except Exception as exc:
             raise _classify(exc, f"submit_review({repo}#{pr_number})") from exc
 

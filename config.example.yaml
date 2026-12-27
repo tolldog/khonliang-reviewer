@@ -7,6 +7,13 @@ db_path: data/reviewer.db
 # Bus URL this agent registers with.
 bus_url: http://localhost:8787
 
+# Optional: post PR reviews as khonliang-reviewer[bot]. Without this block,
+# GitHub auth uses GITHUB_TOKEN, GH_TOKEN, then gh auth token.
+# github_app:
+#   client_id: "Iv23liaGi8JFfwLHYZI2"  # GitHub App ID 6423444 also works.
+#   installation_id: 198275858  # null discovers the target repo's installation.
+#   private_key_path: /opt/khonliang/etc/reviewer/github-app.pem  # Agent-owned, mode 0600.
+
 # Selector-layer default provider/model. Resolution order for
 # `handle_review_text` / `handle_review_diff`: caller-supplied
 # `(backend, model)` always wins; otherwise the rule table

@@ -55,6 +55,36 @@ cp config.example.yaml config.yaml
 
 `config.yaml` is local-only.
 
+### GitHub App authentication for PR reviews (optional)
+
+Configure `github_app` in the agent's `config.yaml` to post reviews as
+`khonliang-reviewer[bot]` rather than as the operator:
+
+```yaml
+github_app:
+  client_id: "Iv23liaGi8JFfwLHYZI2"
+  installation_id: 198275858
+  private_key_path: /opt/khonliang/etc/reviewer/github-app.pem
+```
+
+`client_id` can also be the numeric App ID (`6423444`). Set `installation_id`
+to `null` to discover it from the target repository. The App must be installed
+on the repositories it reviews, with **Pull requests: Read and write** and
+**Contents**, **Checks**, and **Metadata: Read-only** permissions.
+
+Install the PEM outside the checkout at the path shown above, owned by the
+agent user (for example, `khonliang`) with mode `0600`. The reviewer rejects
+keys accessible by group or others. Do not commit the PEM or put its contents
+in YAML. If App authentication fails, the reviewer
+reports an error without falling back to personal credentials. Omit the
+whole block to keep using `GITHUB_TOKEN`, `GH_TOKEN`, then `gh auth token`.
+This setting does not change GitHub Copilot provider authentication.
+
+Call `reviewer-primary.health_check` on the bus to confirm the App login.
+Its `review_identity` is `khonliang-reviewer[bot]` for this App, or `null`
+if App auth is not configured. Identity lookup failures are reported in
+`review_identity_error`.
+
 ### Claude backend provisioning (optional)
 
 The Claude-via-CLI provider needs a subscription OAuth token. This is not an
