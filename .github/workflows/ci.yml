@@ -21,8 +21,6 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install test dependencies
-        run: >-
-          python -m pip install '.[test]'
-          'khonliang-bus-lib @ git+https://github.com/tolldog/khonliang-bus-lib.git@main'
+        run: python -m pip install -r requirements-dev.txt '.[test]'
       - name: Run tests
         run: python -m pytest -q
