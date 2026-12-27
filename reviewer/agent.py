@@ -51,6 +51,9 @@ from khonliang_reviewer import (
 )
 
 from reviewer.distill import run_pipeline
+from reviewer.providers._finding_severity import (
+    approval_severities as raw_approval_severities,
+)
 from reviewer.rules.distill import Audience, BodyMode, DedupStrategy
 
 from reviewer.config.prompts import (
@@ -2443,13 +2446,20 @@ class ReviewerAgent(BaseAgent):
             except EvaluatorError as exc:
                 return {"error": str(exc)}
 
-        if consensus_runs > 1:
-            result = await self._run_consensus(
-                provider, request, consensus_runs, consensus_min
-            )
-        else:
-            result = await provider.review(request)
-
+        severity_token = (
+            raw_approval_severities.set(approval_severities)
+            if approval_severities is not None else None
+        )
+        try:
+            if consensus_runs > 1:
+                result = await self._run_consensus(
+                    provider, request, consensus_runs, consensus_min
+                )
+            else:
+                result = await provider.review(request)
+        finally:
+            if severity_token is not None:
+                raw_approval_severities.reset(severity_token)
         # Evaluator-hot pass (fr_reviewer_cb081fa8 second cut). Runs
         # AFTER consensus consolidation but BEFORE severity_floor —
         # the evaluator sees pre-floor findings so it can drop nits
@@ -2478,7 +2488,9 @@ class ReviewerAgent(BaseAgent):
         # pipeline so audit / benchmark callers always see raw
         # provider output.
         if approval_severities is not None:
-            approval_severities.update(f.severity for f in result.findings)
+            approval_severities.update(
+                f.severity if isinstance(f.severity, str) else "" for f in result.findings
+            )
         result = run_pipeline(result, distill_config)
         await self._record_usage(result)
 
@@ -3429,15 +3441,16 @@ class ReviewerAgent(BaseAgent):
                     "error": "",
                     **({"partial": True} if deciding_approval else {}),
                 }
-        if review_result.get("error") and not deciding_approval:
+        if review_result.get("error"):
+            if deciding_approval:
+                event_info["approve_blocked_reason"] = "review_degraded"
             return {**review_result, **event_info}
 
         posted_body, posted_comments = _format_for_github(review_result)
-        if review_result.get("error"):
-            posted_body = "Approval not submitted: the PR review did not complete."
         if approval_severities is not None:
             approval_severities.update(
-                f.get("severity", "") for f in review_result.get("findings", [])
+                severity if isinstance(severity := f.get("severity"), str) else ""
+                for f in review_result.get("findings", [])
             )
             blocked = None
             if _pr_review_degraded(review_result):

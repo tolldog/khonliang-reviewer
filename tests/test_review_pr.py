@@ -292,6 +292,9 @@ class _FakeGithub:
         file_content_error: Exception | None = None,
         current_head: str | None = None,
         author: str = "contributor",
+        identity: str | None = "khonliang-reviewer[bot]",
+        comparison_error: GithubClientError | None = None,
+        head_recheck_error: GithubClientError | None = None,
     ):
         self._metadata = metadata or PRMetadata(
             repo="tolldog/example",
@@ -304,6 +307,9 @@ class _FakeGithub:
             author=author,
         )
         self._current_head = current_head
+        self._identity = identity
+        self._comparison_error = comparison_error
+        self._head_recheck_error = head_recheck_error
         self._metadata_fetches = 0
         self.comparison_refs: list[tuple[str, str]] = []
         self._diff = diff
@@ -331,15 +337,20 @@ class _FakeGithub:
         if self._metadata_error is not None:
             raise self._metadata_error
         self._metadata_fetches += 1
-        if self._metadata_fetches > 1 and self._current_head is not None:
-            return replace(self._metadata, head_sha=self._current_head)
+        if self._metadata_fetches > 1:
+            if self._head_recheck_error is not None:
+                raise self._head_recheck_error
+            if self._current_head is not None:
+                return replace(self._metadata, head_sha=self._current_head)
         return self._metadata
 
-    async def whoami(self) -> str:
-        return "khonliang-reviewer[bot]"
+    async def whoami(self) -> str | None:
+        return self._identity
 
     async def get_comparison_diff(self, repo: str, base_sha: str, head_sha: str) -> str:
         self.comparison_refs.append((base_sha, head_sha))
+        if self._comparison_error is not None:
+            raise self._comparison_error
         return self._diff
 
     async def get_pr_diff(self, repo: str, pr_number: int) -> str:
@@ -615,6 +626,106 @@ async def test_review_pr_opt_in_approval(
         assert submission["commit_sha"] == "abc123"
     if reason == "head_changed":
         assert "PR head changed" in submission["body"]
+
+
+async def _call_with_approval(tmp_path, github, provider, *, threshold="nit", **args):
+    config = tmp_path / "approval.yaml"
+    config.write_text(
+        f"approval:\n  allow_approve: true\n  max_severity_for_approve: {threshold}\n",
+        encoding="utf-8",
+    )
+    return await _make_harness(provider, github=github, config_path=str(config)).call(
+        "review_pr",
+        {"repo": "tolldog/example", "pr_number": 42, "event": "AUTO", **args},
+    )
+
+
+@pytest.mark.parametrize(
+    ("github_args", "reason"),
+    [
+        ({"comparison_error": GithubClientError("no comparison")}, "head_unavailable"),
+        ({"head_recheck_error": GithubClientError("recheck failed")}, "head_unavailable"),
+        ({"current_head": ""}, "head_unavailable"),
+        ({"identity": None}, "identity_unavailable"),
+        ({"diff": ""}, "review_degraded"),
+    ],
+)
+async def test_review_pr_comments_when_approval_cannot_be_verified(tmp_path, github_args, reason):
+    github = _FakeGithub(**github_args)
+    provider = _RecordingProvider("ollama", _make_result())
+    result = await _call_with_approval(tmp_path, github, provider)
+    assert result["approve_blocked_reason"] == reason
+    assert github.submit_calls[0]["event"] == result["event_submitted"] == "COMMENT"
+
+
+async def test_review_pr_rejects_invalid_approval_threshold(tmp_path):
+    github = _FakeGithub()
+    provider = _RecordingProvider("ollama", _make_result())
+    result = await _call_with_approval(tmp_path, github, provider, threshold="urgent")
+    assert result["approve_blocked_reason"] == "invalid_approval_config"
+    assert result["event_submitted"] is None
+    assert provider.last_request is None
+    assert github.submit_calls == []
+
+
+@pytest.mark.parametrize("event", ["AUTO", "APPROVE"])
+async def test_review_pr_preserves_hard_review_error_without_posting(tmp_path, event):
+    github = _FakeGithub()
+    provider = _RecordingProvider(
+        "ollama", replace(_make_result(), error="Review model unavailable")
+    )
+    result = await _call_with_approval(tmp_path, github, provider, event=event)
+    assert result["error"] == "Review model unavailable"
+    assert result["approve_blocked_reason"] == "review_degraded"
+    assert result["event_submitted"] is None
+    assert github.submit_calls == []
+
+
+@pytest.mark.parametrize("raw_severity", [{}, {"severity": ""}, {"severity": "urgent"}])
+async def test_review_pr_blocks_invalid_severity_normalized_by_provider(tmp_path, raw_severity):
+    from reviewer.providers.codex_cli import _parse_payload
+
+    class _ParsedCodexProvider(_RecordingProvider):
+        async def review(self, request):
+            return _parse_payload(
+                {"findings": [{"title": "Finding", "body": "Details", **raw_severity}]},
+                request=request,
+                model="gpt-test",
+                started_wall=1.0,
+                duration_ms=1,
+            )
+
+    github = _FakeGithub()
+    result = await _call_with_approval(
+        tmp_path, github, _ParsedCodexProvider("ollama", _make_result()), threshold="comment"
+    )
+    assert result["findings"][0]["severity"] == "comment"
+    assert result["approve_blocked_reason"] == "findings_exceed_threshold"
+    assert github.submit_calls[0]["event"] == result["event_submitted"] == "COMMENT"
+
+
+async def test_review_pr_severity_floor_cannot_hide_a_finding_from_approval(tmp_path):
+    github = _FakeGithub()
+    provider = _RecordingProvider(
+        "ollama",
+        _make_result(findings=[
+            ReviewFinding(severity="comment", title="Finding", body="Details"),
+        ]),
+    )
+    result = await _call_with_approval(tmp_path, github, provider, severity_floor="concern")
+    assert result["findings"] == []
+    assert result["approve_blocked_reason"] == "findings_exceed_threshold"
+    assert github.submit_calls[0]["event"] == result["event_submitted"] == "COMMENT"
+
+
+async def test_review_pr_dry_run_previews_approval_without_rechecking_head(tmp_path):
+    github = _FakeGithub(current_head="changed")
+    provider = _RecordingProvider("ollama", _make_result())
+    result = await _call_with_approval(tmp_path, github, provider, dry_run=True)
+    assert result["github"]["event"] == "APPROVE"
+    assert result["event_submitted"] is None
+    assert result["approve_blocked_reason"] is None
+    assert github.submit_calls == []
 
 
 async def test_review_pr_partial_artifact_review_cannot_approve(tmp_path):

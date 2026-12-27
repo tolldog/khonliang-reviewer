@@ -34,6 +34,7 @@ from khonliang_reviewer import (
     UsageEvent,
 )
 
+from reviewer.providers._finding_severity import collect_raw_findings
 from reviewer.providers._prompt import (
     REVIEW_RESPONSE_SCHEMA,
     binary_questions_active,
@@ -399,9 +400,7 @@ def _parse_envelope(
         payload = parsed
 
     summary = str(payload.get("summary", ""))
-    raw_findings = payload.get("findings") or []
-    if not isinstance(raw_findings, list):
-        raw_findings = []
+    raw_findings = collect_raw_findings(payload)
     findings = [
         ReviewFinding(
             severity=item.get("severity", "comment"),

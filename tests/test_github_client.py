@@ -233,7 +233,7 @@ async def test_submit_review_forwards_payload():
         7,
         body="body",
         comments=[{"path": "a", "line": 1, "body": "b", "side": "RIGHT"}],
-        event="COMMENT",
+        event="APPROVE",
         commit_sha="deadbeef",
     )
 
@@ -241,7 +241,7 @@ async def test_submit_review_forwards_payload():
     assert captured["name"] == "example"
     assert captured["pr_number"] == 7
     assert captured["kwargs"]["body"] == "body"
-    assert captured["kwargs"]["event"] == "COMMENT"
+    assert captured["kwargs"]["event"] == "APPROVE"
     assert captured["kwargs"]["commit_id"] == "deadbeef"
     assert len(captured["kwargs"]["comments"]) == 1
     assert submitted.id == 123

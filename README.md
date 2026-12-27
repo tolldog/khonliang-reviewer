@@ -101,12 +101,19 @@ comment and explicit `APPROVE` is rejected.
 With approval enabled, `AUTO` and `APPROVE` can approve only a complete,
 non-degraded review of the still-current PR head, where no finding exceeds
 `approval.max_severity_for_approve` (`nit` < `comment` < `concern`, inclusive).
+Missing or unknown finding severities also block approval.
 The App never approves its own PRs. If approval is blocked, `AUTO` requests
 changes for a `concern` and otherwise comments; explicit `APPROVE` comments.
+A review error returns without posting anything.
 If the head moves before approval is submitted, the review is posted as a
 comment with a note. Responses report `event_requested`, `event_submitted`
 (null when nothing was posted), and `approve_blocked_reason` (null when not
-blocked).
+blocked). A dry run previews the decision without re-checking the current head or
+posting a review.
+
+PR content can still influence model findings through prompt injection.
+Independent App approval is not a substitute for the human gateway plan
+approval.
 
 ### Claude backend provisioning (optional)
 
