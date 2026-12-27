@@ -18,7 +18,7 @@ dependencies = [
     # 0.13; this provider passes ``auth=`` (see reviewer/github_client.py).
     # Bump the floor accordingly so the install fails loudly on stale
     # versions instead of getting a runtime TypeError on first review_pr.
-    "githubkit>=0.13",
+    "githubkit[auth-app]>=0.16",
 ]
 
 [project.optional-dependencies]

@@ -29,7 +29,15 @@ from __future__ import annotations
 
 import logging
 import os
+import stat
 import subprocess
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from threading import Lock
+from typing import Any
+from urllib.parse import quote
+
+from reviewer.github_client import GithubAuthError
 
 __all__ = ["get_github_token", "get_tabbyapi_key"]
 
@@ -43,8 +51,141 @@ logger = logging.getLogger(__name__)
 _GITHUB_ENV_VARS = ("GITHUB_TOKEN", "GH_TOKEN")
 
 
-def get_github_token() -> str | None:
-    """Return a GitHub OAuth token, or ``None`` if none can be discovered.
+@dataclass(frozen=True)
+class GithubAppConfig:
+    client_id: str
+    installation_id: int | None
+    private_key_path: str
+
+    @classmethod
+    def from_config(cls, value: Any) -> GithubAppConfig:
+        if not isinstance(value, dict):
+            raise GithubAuthError("github_app must be a mapping")
+        client_id = value.get("client_id")
+        if type(client_id) is int:
+            client_id = str(client_id)
+        if not isinstance(client_id, str) or not client_id.strip():
+            raise GithubAuthError("github_app.client_id must be a non-empty App client ID or App ID")
+        installation_id = value.get("installation_id")
+        if installation_id is not None and (
+            type(installation_id) is not int or installation_id <= 0
+        ):
+            raise GithubAuthError("github_app.installation_id must be a positive integer or null")
+        key_path = value.get("private_key_path")
+        if not isinstance(key_path, str) or not key_path.strip():
+            raise GithubAuthError("github_app.private_key_path must be a non-empty path")
+        return cls(client_id.strip(), installation_id, key_path)
+
+
+class GithubAppCredentials:
+    """Process-local installation tokens and App identity for one configuration."""
+
+    def __init__(self, config: GithubAppConfig):
+        self._config = config
+        self._lock = Lock()
+        self._installations: dict[str | None, int] = {}
+        self._tokens: dict[int, tuple[str, datetime]] = {}
+        self._identity: str | None = None
+
+    def token(self, repo: str | None) -> str:
+        with self._lock:
+            installation_id = self._config.installation_id or self._installations.get(repo)
+            if installation_id is not None:
+                cached = self._tokens.get(installation_id)
+                if cached is not None and datetime.now(timezone.utc) < cached[1]:
+                    return cached[0]
+
+            operation = "initialize App authentication"
+            try:
+                with self._app_client() as app:
+                    if installation_id is None:
+                        operation = f"discover installation for {repo}" if repo else "list installations"
+                        if repo:
+                            owner, name = repo.split("/", 1)
+                            path = f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/installation"
+                            installation_id = app.request("GET", path).json()["id"]
+                        else:
+                            installations = app.request(
+                                "GET", "/app/installations", params={"per_page": 2}
+                            ).json()
+                            if len(installations) != 1:
+                                raise GithubAuthError(
+                                    "GitHub App installation discovery requires a target repository "
+                                    "or exactly one installation; set github_app.installation_id"
+                                )
+                            installation_id = installations[0]["id"]
+                    operation = f"mint installation token for installation {installation_id}"
+                    minted = app.request(
+                        "POST", f"/app/installations/{installation_id}/access_tokens", json={}
+                    ).json()
+                    expires = datetime.fromisoformat(minted["expires_at"])
+                    token = minted["token"]
+                    if not isinstance(token, str) or not token or expires.tzinfo is None:
+                        raise GithubAuthError("GitHub App returned an invalid installation token response")
+                    self._tokens[installation_id] = (token, expires - timedelta(minutes=5))
+                    self._installations[repo] = installation_id
+                    return token
+            except GithubAuthError:
+                raise
+            except Exception as exc:
+                raise _app_error(operation, exc) from None
+
+    def whoami(self) -> str:
+        with self._lock:
+            if self._identity is None:
+                try:
+                    with self._app_client() as app:
+                        slug = app.request("GET", "/app").json()["slug"]
+                        if not isinstance(slug, str) or not slug:
+                            raise GithubAuthError("GitHub App response did not contain a usable slug")
+                        self._identity = f"{slug}[bot]"
+                except GithubAuthError:
+                    raise
+                except Exception as exc:
+                    raise _app_error("read App identity", exc) from None
+            return self._identity
+
+    def _app_client(self) -> Any:
+        from githubkit import GitHub
+        from githubkit.auth import AppAuthStrategy
+
+        path = self._config.private_key_path
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            with os.fdopen(fd, encoding="utf-8") as key_file:
+                info = os.fstat(key_file.fileno())
+                if not stat.S_ISREG(info.st_mode):
+                    raise GithubAuthError(f"GitHub App key must be a regular file: {path}")
+                if info.st_uid != os.getuid() or info.st_mode & 0o022:
+                    raise GithubAuthError(
+                        f"GitHub App key must be owned by the agent user and not "
+                        f"group- or world-writable: {path}"
+                    )
+                private_key = key_file.read()
+        except (OSError, UnicodeError, ValueError):
+            raise GithubAuthError(f"GitHub App key is missing or unreadable: {path}") from None
+
+        # The SDK signs an RS256 JWT and applies it to App endpoints. We own the
+        # installation token cache because the SDK's refresh margin is one minute.
+        return GitHub(auth=AppAuthStrategy(
+            app_id=None, client_id=self._config.client_id, private_key=private_key
+        ))
+
+
+def _app_error(operation: str, exc: Exception) -> GithubAuthError:
+    # Do not include HTTP bodies, request headers, or signing-library input.
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    detail = f"HTTP {status}" if status else type(exc).__name__
+    return GithubAuthError(f"GitHub App could not {operation}: {detail}")
+
+
+def get_github_token(
+    *, github_app: GithubAppCredentials | None = None, repo: str | None = None
+) -> str | None:
+    """Return a GitHub token, or ``None`` if none can be discovered.
+
+    Configured App authentication takes precedence and raises on failure.
+    Without an App, use the following personal credential sources:
 
     Discovery order (each step is skipped silently if the source is
     empty / unreadable):
@@ -56,9 +197,11 @@ def get_github_token() -> str | None:
        configured to use on this host. Portable across unix variants
        because gh handles the platform-specific details.
 
-    The resulting string is never cached or logged; every call reruns
-    the discovery so a rotated token is picked up without restart.
+    Personal tokens are never cached or logged; every call reruns discovery
+    so a rotated token is picked up without restart.
     """
+    if github_app is not None:
+        return github_app.token(repo)
     for name in _GITHUB_ENV_VARS:
         value = os.environ.get(name)
         if value is None:

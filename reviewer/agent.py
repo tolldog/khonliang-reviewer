@@ -67,7 +67,8 @@ from reviewer.config.repo import (
 )
 from dispatcher_lib import DispatcherClient
 
-from reviewer.github_client import GithubClientError, ReviewerGithubClient
+from reviewer.credentials import GithubAppConfig, GithubAppCredentials
+from reviewer.github_client import GithubAuthError, GithubClientError, ReviewerGithubClient
 from reviewer.providers import (
     ClaudeCliProvider,
     ClaudeCliProviderConfig,
@@ -3283,8 +3284,8 @@ class ReviewerAgent(BaseAgent):
         except ScoringModeError as exc:
             return {"error": str(exc)}
 
-        github = self._ensure_github_client()
         try:
+            github = self._ensure_github_client()
             # Fetches are independent; run them concurrently to halve
             # end-to-end latency on high-latency GitHub API links.
             metadata, diff = await asyncio.gather(
@@ -3959,6 +3960,15 @@ class ReviewerAgent(BaseAgent):
             "total_cost_usd": sum(s.total_cost_usd for s in summaries),
         }
 
+    @handler("health_check")
+    async def handle_health_check(self, args: dict[str, Any]) -> dict[str, Any]:
+        health = await super().handle_health_check(args)
+        health["review_identity"] = None
+        try:
+            health["review_identity"] = await self._ensure_github_client().whoami()
+        except GithubAuthError as exc:
+            health["review_identity_error"] = str(exc)
+        return health
     @handler("list_models")
     async def handle_list_models(self, args: dict[str, Any]) -> dict[str, Any]:
         """Enumerate registered backends + declared models.
@@ -4040,7 +4050,13 @@ class ReviewerAgent(BaseAgent):
         if self._injected_github is not None:
             return self._injected_github
         if self._cached_github is None:
-            self._cached_github = ReviewerGithubClient()
+            config = self._load_config(for_github=True)
+            app = (
+                GithubAppCredentials(GithubAppConfig.from_config(config["github_app"]))
+                if "github_app" in config
+                else None
+            )
+            self._cached_github = ReviewerGithubClient(github_app=app)
         return self._cached_github
 
     def _ensure_usage_store(self) -> UsageStore:
@@ -4445,20 +4461,16 @@ class ReviewerAgent(BaseAgent):
             ),
         )
 
-    def _load_config(self) -> dict[str, Any]:
-        """Load ``self.config_path`` as YAML, tolerating missing file / pyyaml / parse or IO errors.
-
-        Every failure path falls back to an empty dict so the agent can
-        still start with defaults — useful for tests, first-run setups,
-        and operator misconfiguration that would otherwise crash the
-        first skill call.
-        """
+    def _load_config(self, *, for_github: bool = False) -> dict[str, Any]:
+        """Load agent YAML; GitHub must not default to personal auth on parse or IO errors."""
         path = getattr(self, "config_path", "") or ""
         if not path:
             return {}
         try:
             import yaml  # type: ignore[import-untyped]
         except ImportError:
+            if for_github:
+                raise GithubAuthError("Cannot load GitHub authentication config: PyYAML is missing") from None
             logger.warning("pyyaml not installed; using default reviewer config")
             return {}
         try:
@@ -4467,12 +4479,16 @@ class ReviewerAgent(BaseAgent):
         except FileNotFoundError:
             logger.warning("reviewer config %s not found; using defaults", path)
             return {}
-        except yaml.YAMLError as exc:
+        except (yaml.YAMLError, UnicodeError) as exc:
+            if for_github:
+                raise GithubAuthError(f"Cannot parse GitHub authentication config: {path}") from None
             logger.warning(
                 "reviewer config %s failed to parse (%s); using defaults", path, exc
             )
             return {}
         except OSError as exc:
+            if for_github:
+                raise GithubAuthError(f"Cannot read GitHub authentication config: {path}") from None
             # Covers PermissionError, IsADirectoryError, and other IO failures.
             logger.warning(
                 "reviewer config %s not readable (%s); using defaults", path, exc
@@ -4481,6 +4497,8 @@ class ReviewerAgent(BaseAgent):
         if isinstance(loaded, dict):
             return loaded
         if loaded is not None:
+            if for_github:
+                raise GithubAuthError(f"GitHub authentication config must be a mapping: {path}")
             logger.warning(
                 "reviewer config %s must have a mapping at the YAML root; "
                 "got %s; using defaults",
